@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  check:
+  checks:
     name: Quality gate
     runs-on: ubuntu-latest
     steps:
@@ -18,8 +18,14 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Run CI
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Run checks
         run: ./ci.sh
