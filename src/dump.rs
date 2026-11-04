@@ -352,17 +352,17 @@ fn get_all_xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
     xattrs
 }
 
-// Try llistxattr (syscall 233 on x86_64) to list xattr names;
-// fall back to known names when it's unavailable (e.g. btrfs).
+// Try llistxattr (via the libc symbol, so the correct syscall number is
+// used on every architecture) to list xattr names; fall back to known
+// names when it's unavailable (e.g. btrfs).
 fn list_xattr_names(c_path: &CString) -> Vec<String> {
     let mut buf = vec![0u8; 4096];
     let ret: libc::ssize_t = unsafe {
-        libc::syscall(
-            233, // __NR_llistxattr on x86_64
+        libc::llistxattr(
             c_path.as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.as_mut_ptr() as *mut libc::c_char,
             buf.len() as libc::size_t,
-        ) as libc::ssize_t
+        )
     };
 
     if ret > 0 {
