@@ -77,11 +77,59 @@ fn attrs_display(attrs: &str) -> String {
     }
 }
 
+/// Render an xattr value for display: printable characters as-is,
+/// NUL and other control codes escaped (\\0, \\xNN), invalid UTF-8
+/// bytes hex-dumped. Values over 100 bytes are abbreviated.
 pub(crate) fn xattr_value_display(value: &[u8]) -> String {
-    if value.len() <= 100 {
-        String::from_utf8_lossy(value).to_string()
+    if value.len() > 100 {
+        return format!("<{} bytes>", value.len());
+    }
+    let mut out = String::new();
+    let mut rest = value;
+    while !rest.is_empty() {
+        match utf8_char_at(rest) {
+            Some((c, len)) => {
+                push_escaped(&mut out, c);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push_str(&format!("\\x{:02x}", rest[0]));
+                rest = &rest[1..];
+            }
+        }
+    }
+    out
+}
+
+/// Decode one char from the front of `rest`; None if the leading byte
+/// does not start a valid UTF-8 sequence.
+fn utf8_char_at(rest: &[u8]) -> Option<(char, usize)> {
+    let len = match rest[0] {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => return None, // stray continuation byte, or 0xf8..=0xff
+    };
+    if rest.len() < len {
+        return None;
+    }
+    let c = std::str::from_utf8(&rest[..len]).ok()?.chars().next()?;
+    Some((c, len))
+}
+
+/// Append a char, escaping NUL and other control codes.
+fn push_escaped(out: &mut String, c: char) {
+    if c == '\0' {
+        out.push_str("\\0");
+    } else if c.is_control() {
+        if (c as u32) < 0x100 {
+            out.push_str(&format!("\\x{:02x}", c as u32));
+        } else {
+            out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        }
     } else {
-        format!("<{} bytes>", value.len())
+        out.push(c);
     }
 }
 
@@ -190,4 +238,47 @@ pub fn list(snapshot_path: &str, prefixes: &[String], count_only: bool) -> Resul
         .map(|r| r.path)
         .collect();
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xattr_value_display;
+
+    #[test]
+    fn nul_is_escaped() {
+        assert_eq!(
+            xattr_value_display(b"system_u:object_r:boot_t:s0\0"),
+            "system_u:object_r:boot_t:s0\\0"
+        );
+    }
+
+    #[test]
+    fn control_chars_escaped() {
+        assert_eq!(xattr_value_display(b"a\tb\x7fc"), "a\\x09b\\x7fc");
+    }
+
+    #[test]
+    fn valid_utf8_printed_as_is() {
+        assert_eq!(xattr_value_display("héllo".as_bytes()), "héllo");
+    }
+
+    #[test]
+    fn invalid_utf8_bytes_hex_dumped() {
+        assert_eq!(xattr_value_display(b"a\xffb"), "a\\xffb");
+    }
+
+    #[test]
+    fn truncated_multibyte_hex_dumped() {
+        assert_eq!(xattr_value_display(b"a\xc3"), "a\\xc3");
+    }
+
+    #[test]
+    fn long_values_abbreviated() {
+        assert_eq!(xattr_value_display(&[b'x'; 101]), "<101 bytes>");
+    }
+
+    #[test]
+    fn empty_value_empty_string() {
+        assert_eq!(xattr_value_display(b""), "");
+    }
 }

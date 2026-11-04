@@ -735,6 +735,19 @@ mod tests {
     }
 
     #[test]
+    fn xattrs_detail_escapes_nul_in_values() {
+        let mut a = regular("/f", 100, 0o644, b"abc");
+        a.xattrs
+            .push(("security.selinux".into(), b"label:s0\0".to_vec()));
+        let mut b = regular("/f", 100, 0o644, b"abc");
+        b.xattrs
+            .push(("security.selinux".into(), b"label:s1\0".to_vec()));
+
+        let detail = format_detail(&a, &b);
+        assert!(detail.contains("X:security.selinux:label:s0\\0\u{2192}label:s1\\0"));
+    }
+
+    #[test]
     fn xattrs_detail_abbreviates_large_values() {
         let mut a = regular("/f", 100, 0o644, b"abc");
         a.xattrs.push(("user.big".into(), vec![0u8; 200]));
