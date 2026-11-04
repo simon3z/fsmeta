@@ -238,10 +238,32 @@ fn push_checksum_diff(base: &FileRecord, curr: &FileRecord, details: &mut Vec<St
     }
 }
 
-// X: xattrs
+// X: xattrs — list every key whose value differs
 fn push_xattrs_diff(base: &FileRecord, curr: &FileRecord, details: &mut Vec<String>) {
-    if xattr_map(base) != xattr_map(curr) {
-        details.push("X:xattrs differ".to_string());
+    let bm = xattr_map(base);
+    let cm = xattr_map(curr);
+    let mut keys: Vec<&str> = bm.keys().chain(cm.keys()).copied().collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        let b = bm.get(key).copied();
+        let c = cm.get(key).copied();
+        if b == c {
+            continue;
+        }
+        details.push(format!(
+            "X:{}:{}\u{2192}{}",
+            key,
+            xattr_value_or_absent(b),
+            xattr_value_or_absent(c)
+        ));
+    }
+}
+
+fn xattr_value_or_absent(v: Option<&Vec<u8>>) -> String {
+    match v {
+        Some(bytes) => crate::show::xattr_value_display(bytes),
+        None => "<absent>".to_string(),
     }
 }
 
@@ -664,6 +686,63 @@ mod tests {
         b.xattrs.push(("user.test".into(), b"2".to_vec()));
         let flags = compare_flags(&a, &b);
         assert_eq!(flag_at(&flags, 10), 'X');
+    }
+
+    #[test]
+    fn xattrs_detail_lists_each_changed_key_sorted() {
+        let mut a = regular("/f", 100, 0o644, b"abc");
+        a.xattrs.push(("user.b".into(), b"old-b".to_vec()));
+        a.xattrs.push(("user.a".into(), b"old-a".to_vec()));
+        let mut b = regular("/f", 100, 0o644, b"abc");
+        b.xattrs.push(("user.b".into(), b"new-b".to_vec()));
+        b.xattrs.push(("user.a".into(), b"new-a".to_vec()));
+
+        let detail = format_detail(&a, &b);
+        assert!(detail.contains("X:user.a:old-a\u{2192}new-a"));
+        assert!(detail.contains("X:user.b:old-b\u{2192}new-b"));
+        assert!(
+            detail.find("X:user.a").unwrap() < detail.find("X:user.b").unwrap(),
+            "keys should be sorted, got: {}",
+            detail
+        );
+    }
+
+    #[test]
+    fn xattrs_detail_shows_absent_sides() {
+        let mut a = regular("/f", 100, 0o644, b"abc");
+        a.xattrs.push(("user.gone".into(), b"1".to_vec()));
+        let mut b = regular("/f", 100, 0o644, b"abc");
+        b.xattrs.push(("user.new".into(), b"2".to_vec()));
+
+        let detail = format_detail(&a, &b);
+        assert!(detail.contains("X:user.gone:1\u{2192}<absent>"));
+        assert!(detail.contains("X:user.new:<absent>\u{2192}2"));
+    }
+
+    #[test]
+    fn xattrs_identical_not_listed() {
+        let mut a = regular("/f", 100, 0o644, b"abc");
+        a.xattrs.push(("user.x".into(), b"v".to_vec()));
+        let mut b = regular("/f", 100, 0o644, b"abc");
+        b.xattrs.push(("user.x".into(), b"v".to_vec()));
+
+        let detail = format_detail(&a, &b);
+        assert_eq!(
+            detail, " ()",
+            "identical xattrs should add no detail, got: {}",
+            detail
+        );
+    }
+
+    #[test]
+    fn xattrs_detail_abbreviates_large_values() {
+        let mut a = regular("/f", 100, 0o644, b"abc");
+        a.xattrs.push(("user.big".into(), vec![0u8; 200]));
+        let mut b = regular("/f", 100, 0o644, b"abc");
+        b.xattrs.push(("user.big".into(), vec![1u8; 300]));
+
+        let detail = format_detail(&a, &b);
+        assert!(detail.contains("X:user.big:<200 bytes>\u{2192}<300 bytes>"));
     }
 
     #[test]

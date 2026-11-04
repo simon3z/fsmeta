@@ -77,7 +77,7 @@ fn attrs_display(attrs: &str) -> String {
     }
 }
 
-fn xattr_value_display(value: &[u8]) -> String {
+pub(crate) fn xattr_value_display(value: &[u8]) -> String {
     if value.len() <= 100 {
         String::from_utf8_lossy(value).to_string()
     } else {

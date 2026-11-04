@@ -178,6 +178,7 @@ For a single flagged file, `--verbose` prints the before → after values:
 ```sh
 $ fsmeta diff --verbose baseline.fs current.fs
  s........C...  /etc/nginx/nginx.conf (s:2479→2641 C:a1b2c3d→9f8e7d6)
+ X.........X...  /etc/hostname (X:security.selinux:unconfined_u:object_r:hostname_t:s0→unconfined_u:object_r:hostname_t:s1)
 ```
 
 The same comparison can be run against the live filesystem instead of a
