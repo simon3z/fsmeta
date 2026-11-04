@@ -124,6 +124,14 @@ fn list(snapshot: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn compare_out(snap: &std::path::Path, live: &[&str]) -> String {
+    let mut args: Vec<&str> = vec!["compare", snap.to_str().unwrap()];
+    args.extend(live.iter().copied());
+    let output = Command::new(bin()).args(args).output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
 // --- dump + show: file types ---
 
 #[test]
@@ -605,6 +613,115 @@ fn compare_subset_path_detects_missing_in_subset() {
     assert!(
         !stdout.lines().any(|l| l.contains("a.txt")),
         "should not flag unchanged, got:\n{}",
+        stdout
+    );
+}
+
+// --- compare: multiple live paths ---
+
+/// `fsmeta compare snap dir/alpha dir/beta` walks several live roots and
+/// filters the baseline to them. Unchanged trees produce no output.
+#[test]
+fn compare_multiple_live_paths_no_changes() {
+    let dir = tmpdir("cmp_multi_same");
+    std::fs::create_dir_all(dir.join("alpha")).unwrap();
+    std::fs::create_dir_all(dir.join("beta")).unwrap();
+    std::fs::write(dir.join("alpha/a.txt"), b"A").unwrap();
+    std::fs::write(dir.join("beta/b.txt"), b"B").unwrap();
+
+    let snap = snap_path("cmp_multi_same");
+    dump_to(&dir, &snap);
+
+    let output = Command::new(bin())
+        .args([
+            "compare",
+            snap.to_str().unwrap(),
+            dir.join("alpha").to_str().unwrap(),
+            dir.join("beta").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.is_empty(),
+        "expected no diff across two live roots, got:\n{}",
+        stdout
+    );
+}
+
+/// Changes in each of several live roots are all detected, and unchanged
+/// files in either root are not flagged.
+#[test]
+fn compare_multiple_live_paths_detects_changes() {
+    let dir = tmpdir("cmp_multi_changes");
+    std::fs::create_dir_all(dir.join("alpha")).unwrap();
+    std::fs::create_dir_all(dir.join("beta")).unwrap();
+    std::fs::write(dir.join("alpha/a.txt"), b"A").unwrap();
+    std::fs::write(dir.join("alpha/a2.txt"), b"A2").unwrap();
+    std::fs::write(dir.join("beta/b.txt"), b"B").unwrap();
+    std::fs::write(dir.join("beta/b2.txt"), b"B2").unwrap();
+
+    let snap = snap_path("cmp_multi_changes");
+    dump_to(&dir, &snap);
+
+    // Modify one file in alpha, remove one in beta, add one in beta
+    std::fs::write(dir.join("alpha/a2.txt"), b"A2-changed").unwrap();
+    std::fs::remove_file(dir.join("beta/b2.txt")).unwrap();
+    std::fs::write(dir.join("beta/b3.txt"), b"B3").unwrap();
+
+    let stdout = compare_out(
+        &snap,
+        &[
+            dir.join("alpha").to_str().unwrap(),
+            dir.join("beta").to_str().unwrap(),
+        ],
+    );
+
+    assert_line_kind(&stdout, ' ', "a2.txt", "a2.txt should be changed");
+    assert_line_kind(&stdout, '-', "b2.txt", "b2.txt should be missing");
+    assert_line_kind(&stdout, '!', "b3.txt", "b3.txt should be leftover");
+
+    // Unchanged files must not be flagged
+    assert!(
+        !stdout.lines().any(|l| l.contains("a.txt")),
+        "a.txt should not be flagged, got:\n{}",
+        stdout
+    );
+    assert!(
+        !stdout.lines().any(|l| l.contains("b.txt")),
+        "b.txt should not be flagged, got:\n{}",
+        stdout
+    );
+    assert_not_both_missing_and_leftover(&stdout);
+}
+
+/// A nested live root (dir/alpha + dir/alpha/sub) is deduped to the outer
+/// root, so behavior matches a single-root compare.
+#[test]
+fn compare_multiple_live_paths_nested_root_deduped() {
+    let dir = tmpdir("cmp_multi_nested");
+    std::fs::create_dir_all(dir.join("alpha/sub")).unwrap();
+    std::fs::write(dir.join("alpha/a.txt"), b"A").unwrap();
+    std::fs::write(dir.join("alpha/sub/s.txt"), b"S").unwrap();
+
+    let snap = snap_path("cmp_multi_nested");
+    dump_to(&dir, &snap);
+
+    let output = Command::new(bin())
+        .args([
+            "compare",
+            snap.to_str().unwrap(),
+            dir.join("alpha").to_str().unwrap(),
+            dir.join("alpha/sub").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.is_empty(),
+        "nested live roots should dedupe to one root, got:\n{}",
         stdout
     );
 }

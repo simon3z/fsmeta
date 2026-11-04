@@ -64,8 +64,9 @@ pub struct CompareArgs {
     /// Baseline snapshot file (or "-" for stdin)
     pub snapshot_a: String,
 
-    /// Live filesystem path to walk
-    pub live_path: String,
+    /// Live filesystem paths to walk (space-separated, repeatable)
+    #[arg(required = true)]
+    pub live_paths: Vec<String>,
 
     /// Skip subtree in live walk (repeatable)
     #[arg(long)]

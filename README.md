@@ -64,7 +64,7 @@ Requires:
 
 ```
 fsmeta dump [OPTIONS] <PATHS...>
-fsmeta compare <SNAPSHOT_A> <LIVE_PATH> [OPTIONS]
+fsmeta compare <SNAPSHOT_A> <LIVE_PATHS...> [OPTIONS]
 fsmeta diff <SNAPSHOT_A> <SNAPSHOT_B> [OPTIONS]
 fsmeta show <SNAPSHOT> <PATH>
 fsmeta list <SNAPSHOT> [OPTIONS]
@@ -81,6 +81,9 @@ find /etc -type f | fsmeta dump --stdin > etc-only.fs
 
 # Compare baseline against live filesystem
 fsmeta compare baseline.fs /
+
+# Compare against several live paths at once
+fsmeta compare baseline.fs /etc /usr --exclude=/proc
 
 # Diff two snapshots
 fsmeta diff baseline.fs current.fs

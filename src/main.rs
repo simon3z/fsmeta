@@ -50,10 +50,25 @@ fn run() -> Result<()> {
 
 fn cmd_dump(args: &cli::DumpArgs) -> Result<()> {
     require_piped_stdout()?;
-    // Canonicalize roots: relative→absolute, fold `.`/`..`, sort, dedupe,
-    // drop any root that lies inside another kept root. Sorted, disjoint
-    // roots preserve global DFS order.
-    let mut roots: Vec<String> = args.paths.iter().map(|p| canon_root(p)).collect();
+    let kept = canon_roots(&args.paths);
+    let config = dump::WalkConfig {
+        paths: kept,
+        excludes: args.exclude.clone(),
+        checksum_size_limit: args.checksum_size_limit,
+        from_stdin: args.stdin,
+        verbose: args.verbose,
+    };
+
+    // Stream records directly to stdout, checking DFS order as we go
+    let rx = dump::walk_stream(&config)?;
+    stream_dump_records(&rx)
+}
+
+/// Canonicalize a set of roots: relative→absolute, fold `.`/`..`, sort,
+/// dedupe, drop any root that lies inside another kept root. Sorted,
+/// disjoint roots preserve global DFS order.
+fn canon_roots(paths: &[String]) -> Vec<String> {
+    let mut roots: Vec<String> = paths.iter().map(|p| canon_root(p)).collect();
     roots.sort();
     roots.dedup();
     let mut kept: Vec<String> = Vec::new();
@@ -66,17 +81,7 @@ fn cmd_dump(args: &cli::DumpArgs) -> Result<()> {
         }
         kept.push(r);
     }
-    let config = dump::WalkConfig {
-        paths: kept,
-        excludes: args.exclude.clone(),
-        checksum_size_limit: args.checksum_size_limit,
-        from_stdin: args.stdin,
-        verbose: args.verbose,
-    };
-
-    // Stream records directly to stdout, checking DFS order as we go
-    let rx = dump::walk_stream(&config)?;
-    stream_dump_records(&rx)
+    kept
 }
 
 /// Canonicalize a root path: absolutize (cwd-joined if relative), fold
@@ -147,17 +152,23 @@ fn stream_dump_records(rx: &std::sync::mpsc::Receiver<crate::record::FileRecord>
 
 fn cmd_compare(args: &cli::CompareArgs) -> Result<()> {
     let full_baseline = format::read_snapshot(&args.snapshot_a)?;
-    let live = canon_root(&args.live_path);
+    let live_roots = canon_roots(&args.live_paths);
 
     // User excludes apply to BOTH the live walk and the baseline, so
     // excluded subtrees can never appear as "missing" leftovers.
     let excludes = args.exclude.clone();
 
-    // Filter baseline to live root and excluded subtrees (preserves sort order)
-    let baseline = filter_baseline(&full_baseline, &live, &excludes);
+    // Filter baseline to live roots and excluded subtrees (preserves sort order)
+    let baseline = filter_baseline(&full_baseline, &live_roots, &excludes);
 
     let mut mc = compare::MergeCompare::new(baseline);
-    let config = compare_walk_config(&live, &excludes);
+    let config = dump::WalkConfig {
+        paths: live_roots,
+        excludes,
+        checksum_size_limit: dump::COMPARE_CHECKSUM_LIMIT,
+        from_stdin: false,
+        verbose: false,
+    };
 
     // Stream live records (same DFS order as baseline), merge and emit
     let rx = dump::walk_stream(&config)?;
@@ -173,43 +184,25 @@ fn cmd_compare(args: &cli::CompareArgs) -> Result<()> {
     Ok(())
 }
 
+/// Keep baseline records that are under one of the live roots and not
+/// excluded. Preserves snapshot (global DFS) order.
 fn filter_baseline(
     full_baseline: &[crate::record::FileRecord],
-    live_path: &str,
+    live_roots: &[String],
     excludes: &[String],
 ) -> Vec<crate::record::FileRecord> {
-    let live_prefix = live_path.trim_end_matches('/');
-    let live_prefix: &str = if live_prefix.is_empty() {
-        "/"
-    } else {
-        live_prefix
-    };
-    if live_prefix == "/" {
-        return full_baseline
-            .iter()
-            .filter(|r| !dump::is_excluded(&r.path, excludes))
-            .cloned()
-            .collect();
-    }
-    let prefix_with_slash = format!("{}/", live_prefix);
+    let full_scope = live_roots.iter().any(|r| r == "/");
     full_baseline
         .iter()
         .filter(|r| {
-            (r.path == live_prefix || r.path.starts_with(&prefix_with_slash))
-                && !dump::is_excluded(&r.path, excludes)
+            let in_scope = full_scope
+                || live_roots
+                    .iter()
+                    .any(|root| r.path == *root || r.path.starts_with(&format!("{root}/")));
+            in_scope && !dump::is_excluded(&r.path, excludes)
         })
         .cloned()
         .collect()
-}
-
-fn compare_walk_config(live_path: &str, excludes: &[String]) -> dump::WalkConfig {
-    dump::WalkConfig {
-        paths: vec![live_path.to_string()],
-        excludes: excludes.to_vec(),
-        checksum_size_limit: dump::COMPARE_CHECKSUM_LIMIT,
-        from_stdin: false,
-        verbose: false,
-    }
 }
 
 fn cmd_diff(args: &cli::DiffArgs) -> Result<()> {
