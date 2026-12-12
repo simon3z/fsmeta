@@ -7,11 +7,10 @@
 use std::process::Command;
 
 fn bin() -> String {
-    let exe = std::env::current_exe().unwrap();
-    // e.g. target/debug/deps/cli-<hash>
-    let mut bin = exe.parent().unwrap().parent().unwrap().to_path_buf();
-    bin.push("fsmeta");
-    bin.to_string_lossy().to_string()
+    // Cargo sets CARGO_BIN_EXE_<name> for integration tests to the absolute
+    // path of the built binary; this is layout-independent (cargo no longer
+    // guarantees the old target/<profile>/deps location).
+    std::env::var("CARGO_BIN_EXE_fsmeta").expect("CARGO_BIN_EXE_fsmeta not set")
 }
 
 fn tmpdir(name: &str) -> std::path::PathBuf {
