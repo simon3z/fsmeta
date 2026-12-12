@@ -126,6 +126,15 @@ check_spec() {
 }
 
 do_sources() {
+    # git archive HEAD ignores uncommitted changes while check_spec
+    # validates the working tree; a dirty tree can bake a stale version
+    # into the binary (observed: a 0.2.0 RPM whose binary reported
+    # 0.1.0 because the bump was uncommitted). Refuse to build from one.
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+        echo "ERROR: uncommitted changes; git archive HEAD would build" >&2
+        echo "stale sources. Commit or stash them first." >&2
+        return 1
+    fi
     # Drop artifacts of previous builds (topdir is persistent and shared).
     rm -f "${RPM_TOP}/RPMS"/*/${NAME}-*.rpm \
          "${RPM_TOP}/SRPMS/${NAME}"-*.src.rpm
