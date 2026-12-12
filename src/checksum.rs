@@ -9,7 +9,10 @@ use std::io::Read;
 pub fn sha1_checksum(path: &std::path::Path) -> Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
-    let mut buf = [0u8; 8192];
+    // 64 KiB: fewer read syscalls per file than the previous 8 KiB, which
+    // matters on real (non-page-cache) disks where checksumming large files
+    // is the dominant cost of a dump.
+    let mut buf = [0u8; 65_536];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
