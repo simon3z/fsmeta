@@ -270,17 +270,27 @@ fn parse_xattr(r: &mut FileRecord, value: &[u8]) -> Result<()> {
 /// siblings) walk order. Uses component-by-component comparison: at the
 /// first differing level, the smaller component wins. A shorter path
 /// (directory/ancestor) comes before a longer path that extends it.
+///
+/// Allocation-free: this runs once per consecutive record pair while
+/// reading a snapshot, so it must not churn the allocator.
 pub(crate) fn dfs_after(a: &str, b: &str) -> bool {
-    let a_parts: Vec<&str> = a.split('/').filter(|s| !s.is_empty()).collect();
-    let b_parts: Vec<&str> = b.split('/').filter(|s| !s.is_empty()).collect();
-
-    for (ap, bp) in a_parts.iter().zip(b_parts.iter()) {
-        if ap != bp {
-            return ap < bp; // a's component is smaller → a comes first → b is after a
+    let mut ai = a.split('/').filter(|s| !s.is_empty());
+    let mut bi = b.split('/').filter(|s| !s.is_empty());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ap), Some(bp)) => {
+                if ap != bp {
+                    // a's component is smaller → a comes first → b is after a
+                    return ap < bp;
+                }
+            }
+            // All common prefixes match: the shorter path (ancestor)
+            // comes first in DFS
+            (None, None) => return false,    // identical paths
+            (None, Some(_)) => return true,  // a is an ancestor of b
+            (Some(_), None) => return false, // b is an ancestor of a
         }
     }
-    // All common prefixes match: the shorter path (ancestor) comes first in DFS
-    a_parts.len() < b_parts.len()
 }
 
 /// Read a full snapshot from a file path (or "-" for stdin) into a path → record index.
