@@ -192,9 +192,5 @@ fn cmd_show(args: &cli::ShowArgs) -> Result<()> {
 }
 
 fn cmd_list(args: &cli::ListArgs) -> Result<()> {
-    let lines = show::list(&args.snapshot, &args.grep, args.count)?;
-    for line in lines {
-        println!("{}", line);
-    }
-    Ok(())
+    show::list(&args.snapshot, &args.grep, args.count)
 }

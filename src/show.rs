@@ -1,24 +1,41 @@
 //! Pretty-print snapshot records: single record and path listing.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use std::io::Write;
 
 use crate::record::FileRecord;
 
 /// Show the record for a given path from a snapshot file.
+///
+/// The snapshot is streamed and the search stops at the first match, so
+/// `show` works on snapshots of any size without loading them. Records
+/// before the match are still order-validated; the record-count trailer
+/// is only checked if the whole snapshot is read (a truncated tail past
+/// the match does not hide the record you asked for).
 pub fn show(snapshot_path: &str, file_path: &str) -> Result<()> {
-    let records = crate::format::read_snapshot(snapshot_path)?;
-
     // Snapshot paths were recorded from canonicalized roots, so normalize
     // the query the same way: relative→absolute, fold . and .., collapse
     // duplicate slashes. (Symlinks are deliberately not resolved: the
     // snapshot stores the path as walked.)
     let key = crate::dump::canon_root(file_path);
-    match records.iter().find(|r| r.path == key) {
-        Some(record) => {
-            print_record(record);
-            Ok(())
+    let mut reader = crate::format::open_snapshot(snapshot_path)?;
+    while let Some(record) = reader.next_record()? {
+        if record.path == key {
+            print_record(&record);
+            return Ok(());
         }
-        None => anyhow::bail!("path not found in snapshot: {}", file_path),
+    }
+    anyhow::bail!("path not found in snapshot: {}", file_path);
+}
+
+/// Write one line to `out`. Returns false when the pipe is gone (the
+/// consumer exited early, e.g. `| head`), in which case the caller
+/// should stop producing output and succeed.
+fn write_line(out: &mut impl Write, line: &str) -> Result<bool> {
+    match writeln!(out, "{}", line) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e).context("write output"),
     }
 }
 
@@ -221,25 +238,34 @@ fn format_perms(perms: u8) -> String {
     }
 }
 
-/// List all paths in a snapshot, optionally filtered by prefix.
-pub fn list(snapshot_path: &str, prefixes: &[String], count_only: bool) -> Result<Vec<String>> {
-    let records = crate::format::read_snapshot(snapshot_path)?;
-
-    if count_only {
-        return Ok(vec![format!("{}", records.len())]);
+/// List paths in a snapshot, optionally filtered by prefix, streaming
+/// them out as they are read (no whole-snapshot load).
+///
+/// With `count_only`, prints the number of matching records instead of
+/// the paths.
+pub fn list(snapshot_path: &str, prefixes: &[String], count_only: bool) -> Result<()> {
+    let mut reader = crate::format::open_snapshot(snapshot_path)?;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut count = 0u64;
+    while let Some(record) = reader.next_record()? {
+        let matches = prefixes.is_empty()
+            || prefixes
+                .iter()
+                .any(|prefix| crate::dump::path_matches_prefix(&record.path, prefix));
+        if !matches {
+            continue;
+        }
+        count += 1;
+        if !count_only && !write_line(&mut out, &record.path)? {
+            return Ok(()); // reader gone (`| head`): stop early
+        }
     }
-
-    let paths: Vec<String> = records
-        .into_iter()
-        .filter(|r| {
-            prefixes.is_empty()
-                || prefixes
-                    .iter()
-                    .any(|prefix| crate::dump::path_matches_prefix(&r.path, prefix))
-        })
-        .map(|r| r.path)
-        .collect();
-    Ok(paths)
+    if count_only {
+        // A broken pipe here is fine: the count is the last output.
+        write_line(&mut out, &count.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

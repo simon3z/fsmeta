@@ -256,6 +256,92 @@ fn list_count() {
     assert_eq!(out.trim(), "3");
 }
 
+#[test]
+fn list_count_with_grep_counts_matches() {
+    let dir = tmpdir("list_count_grep");
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/f"), b"y").unwrap();
+    let snap = snap_path("list_count_grep");
+    dump_to(&dir, &snap);
+
+    // --count counts the records --grep matches: sub dir + sub/f = 2
+    let prefix = format!("{}/sub", dir.to_str().unwrap());
+    let out = list(&snap, &["--grep", &prefix, "--count"]);
+    assert_eq!(out.trim(), "2");
+}
+
+/// `list | head` (consumer closes the pipe early) must exit quietly,
+/// like dump does.
+#[test]
+fn list_exits_zero_on_broken_pipe() {
+    let dir = tmpdir("epipe_list");
+    // Enough records that the output cannot fit in the pipe buffer.
+    for i in 0..4000 {
+        std::fs::write(dir.join(format!("f{i:04}")), b"x").unwrap();
+    }
+    let snap = snap_path("epipe_list");
+    dump_to(&dir, &snap);
+
+    let mut child = Command::new(bin())
+        .args(["list", snap.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Close the read end before the writer can finish.
+    drop(child.stdout.take());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "list should exit 0 when stdout closes early"
+    );
+}
+
+/// `show` streams the snapshot and stops at the first match, so a
+/// record found before a truncated tail is still returned; a missing
+/// path reads to the end and reports the truncation.
+#[test]
+fn show_finds_record_in_truncated_snapshot() {
+    let dir = tmpdir("show_trunc");
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+    std::fs::write(dir.join("b.txt"), b"y").unwrap();
+    let snap = snap_path("show_trunc");
+    dump_to(&dir, &snap);
+
+    // Chop off the trailer (2-byte magic + 8-byte count).
+    let mut bytes = std::fs::read(&snap).unwrap();
+    let len = bytes.len();
+    bytes.truncate(len - 10);
+    std::fs::write(&snap, &bytes).unwrap();
+
+    let out = Command::new(bin())
+        .args([
+            "show",
+            snap.to_str().unwrap(),
+            dir.join("a.txt").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "show should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("a.txt"));
+
+    let out = Command::new(bin())
+        .args([
+            "show",
+            snap.to_str().unwrap(),
+            dir.join("nope").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("truncated"));
+}
+
 // --- diff: no changes ---
 
 #[test]
