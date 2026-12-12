@@ -117,8 +117,10 @@ fn walk_stdin(
     for line in std::io::stdin().lines() {
         match line {
             Ok(line) => {
-                let line = line.trim();
-                if line.is_empty() {
+                // Lines already strips \n and \r\n. Do not trim the
+                // path itself: leading/trailing spaces are legal in
+                // filenames. Only skip blank (or whitespace-only) lines.
+                if line.trim().is_empty() {
                     continue;
                 }
                 lines.push(line.to_string());

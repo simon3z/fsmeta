@@ -1238,3 +1238,41 @@ fn show_missing_path_exits_nonzero() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not found"), "unhelpful stderr: {err}");
 }
+
+/// Stdin paths keep leading/trailing spaces: they are legal in
+/// filenames, and trimming them would silently drop the record.
+#[test]
+fn dump_stdin_preserves_spaces_in_paths() {
+    let dir = tmpdir("stdin_ws");
+    std::fs::create_dir_all(dir.join("sub dir")).unwrap();
+    std::fs::write(dir.join(" x "), b"x").unwrap();
+    std::fs::write(dir.join("sub dir/f a"), b"y").unwrap();
+
+    let snap = snap_path("stdin_ws");
+    let mut child = Command::new(bin())
+        .args(["dump", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        let input = format!(
+            "{}/sub dir/f a\n{}\n\n",
+            dir.to_string_lossy(),
+            dir.join(" x ").to_string_lossy()
+        );
+        stdin.write_all(input.as_bytes()).unwrap();
+    } // drop stdin → EOF
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    std::fs::write(&snap, output.stdout).unwrap();
+
+    // whitespace-only line was skipped, both real paths were captured
+    let out = show(&snap, &dir.join(" x "));
+    assert!(out.contains("Path:"), "trailing-space path missing:\n{out}");
+    let out = show(&snap, &dir.join("sub dir/f a"));
+    assert!(out.contains("Path:"), "interior-space path missing:\n{out}");
+}

@@ -6,7 +6,7 @@
 [![Rust edition: 2021](https://img.shields.io/badge/rust-2021-orange.svg)](https://doc.rust-lang.org/edition-guide)
 [![Dependencies: 4](https://img.shields.io/badge/dependencies-4-green.svg)](Cargo.toml)
 [![Quality](https://github.com/simon3z/fsmeta/actions/workflows/quality.yml/badge.svg)](https://github.com/simon3z/fsmeta/actions/workflows/quality.yml)
-[![Tests: 137](https://img.shields.io/badge/tests-137-brightgreen.svg)](tests/)
+[![Tests: 138](https://img.shields.io/badge/tests-138-brightgreen.svg)](tests/)
 
 Filesystem metadata dump and diff tool for Linux.
 
