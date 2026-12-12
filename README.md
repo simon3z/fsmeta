@@ -6,7 +6,7 @@
 [![Rust edition: 2021](https://img.shields.io/badge/rust-2021-orange.svg)](https://doc.rust-lang.org/edition-guide)
 [![Dependencies: 4](https://img.shields.io/badge/dependencies-4-green.svg)](Cargo.toml)
 [![Quality](https://github.com/simon3z/fsmeta/actions/workflows/quality.yml/badge.svg)](https://github.com/simon3z/fsmeta/actions/workflows/quality.yml)
-[![Tests: 136](https://img.shields.io/badge/tests-136-brightgreen.svg)](tests/)
+[![Tests: 137](https://img.shields.io/badge/tests-137-brightgreen.svg)](tests/)
 
 Filesystem metadata dump and diff tool for Linux.
 
@@ -181,7 +181,7 @@ For a single flagged file, `--verbose` prints the before → after values:
 ```sh
 $ fsmeta diff --verbose baseline.fs current.fs
  s........C...  /etc/nginx/nginx.conf (s:2479→2641 C:a1b2c3d→9f8e7d6)
- ..........X..  /etc/hostname (X:security.selinux:unconfined_u:object_r:hostname_t:s0→unconfined_u:object_r:hostname_t:s1)
+ ..........X..  /etc/hostname (X:security.selinux:unconfined_u:object_r:hostname_t:s0\0→unconfined_u:object_r:hostname_t:s1\0)
 ```
 
 The same comparison can be run against the live filesystem instead of a
@@ -206,11 +206,11 @@ Group:   root
 Perms:   (none)
 Attrs:   (none)
 Hardlinks: 1
-Size:      2479
-Mtime:     2025-08-28 14:27:58 (1787927278)
+Size:      2.4 KB (2479 bytes)
+Mtime:     2026-08-28 14:27:58 (1787927278)
 SHA1:      a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0
 Xattrs:
-  security.selinux: unconfined_u:object_r:etc_t:s0
+  security.selinux: unconfined_u:object_r:etc_t:s0\0
 
 # List paths under a directory, or count everything
 $ fsmeta list baseline.fs --grep /etc/nginx

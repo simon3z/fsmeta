@@ -210,10 +210,14 @@ fn format_detail_extended(base: &FileRecord, curr: &FileRecord, details: &mut Ve
     push_file_type_diff(base, curr, details);
 }
 
-// S: symlink target
+// S: symlink target — same condition as flag 8: both sides are symlinks
+// and the targets differ. (A type change such as file→symlink is
+// reported by F, not with a dangling S detail.)
 fn push_symlink_diff(base: &FileRecord, curr: &FileRecord, details: &mut Vec<String>) {
-    let either_symlink = base.file_type == FileType::Symlink || curr.file_type == FileType::Symlink;
-    if either_symlink && base.symlink_target != curr.symlink_target {
+    if base.file_type == FileType::Symlink
+        && curr.file_type == FileType::Symlink
+        && base.symlink_target != curr.symlink_target
+    {
         details.push(format!(
             "S:{}→{}",
             base.symlink_target.as_deref().unwrap_or("<none>"),
@@ -437,6 +441,49 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let flags = extract_flags(&lines[0]);
         assert!(flags.ends_with('F'));
+    }
+
+    /// The S detail must agree with flag 8: only when both sides are
+    /// symlinks with different targets. A type change (file→symlink) is
+    /// reported by F, not with a dangling S detail.
+    #[test]
+    fn verbose_symlink_detail_matches_flag() {
+        // file → symlink: F flag, no S flag, no S detail
+        let baseline = vec![reg("/f", 100)];
+        let mut mc = MergeCompare::new(baseline);
+        let live = FileRecord {
+            path: "/f".into(),
+            file_type: FileType::Symlink,
+            symlink_target: Some("/target".into()),
+            ..Default::default()
+        };
+        let lines = mc.process(&live, true);
+        assert_eq!(lines.len(), 1);
+        let flags = extract_flags(&lines[0]);
+        assert!(flags.ends_with('F'), "got: {}", lines[0]);
+        assert!(!flags.contains('S'), "got: {}", lines[0]);
+        assert!(!lines[0].contains("S:"), "dangling S detail: {}", lines[0]);
+        assert!(lines[0].contains("F:Regular"), "got: {}", lines[0]);
+
+        // symlink → symlink with a different target: S flag and S detail
+        let mut a = FileRecord {
+            path: "/l".into(),
+            ..Default::default()
+        };
+        a.file_type = FileType::Symlink;
+        a.symlink_target = Some("/a".into());
+        let mut mc2 = MergeCompare::new(vec![a]);
+        let mut b = FileRecord {
+            path: "/l".into(),
+            ..Default::default()
+        };
+        b.file_type = FileType::Symlink;
+        b.symlink_target = Some("/b".into());
+        let lines = mc2.process(&b, true);
+        assert_eq!(lines.len(), 1);
+        let flags = extract_flags(&lines[0]);
+        assert!(flags.contains('S'), "got: {}", lines[0]);
+        assert!(lines[0].contains("S:/a→/b"), "got: {}", lines[0]);
     }
 
     #[test]

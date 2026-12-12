@@ -125,7 +125,7 @@ String of characters, one per flag:
 
 ```
 fsmeta dump [OPTIONS] [PATHS...]
-fsmeta compare <SNAPSHOT_A> <LIVE_PATH> [OPTIONS]
+fsmeta compare <SNAPSHOT_A> <LIVE_PATHS...> [OPTIONS]
 fsmeta diff <SNAPSHOT_A> <SNAPSHOT_B> [OPTIONS]
 fsmeta show <SNAPSHOT> <PATH>
 fsmeta list <SNAPSHOT> [OPTIONS]
