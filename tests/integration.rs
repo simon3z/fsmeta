@@ -1104,3 +1104,37 @@ fn diff_exits_zero_on_broken_pipe() {
         "diff should exit 0 when stdout closes early"
     );
 }
+
+// --- xattrs ---
+
+/// Set an xattr via python3 (setfattr may not be installed); returns
+/// false when xattrs are unavailable, so the test can skip.
+fn set_xattr(path: &std::path::Path, name: &str, value_hex: &str) -> bool {
+    let script = "import os,sys; os.setxattr(sys.argv[1].encode(), sys.argv[2].encode(), bytes.fromhex(sys.argv[3]))";
+    Command::new("python3")
+        .args([script, path.to_str().unwrap(), name, value_hex])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn xattrs_and_empty_values_are_captured() {
+    let dir = tmpdir("xattr_cap");
+    let f = dir.join("f.txt");
+    std::fs::write(&f, b"x").unwrap();
+    // "hello", plus an empty value (previously dropped by the reader)
+    if !set_xattr(&f, "user.fsmeta_test", "68656c6c6f") || !set_xattr(&f, "user.fsmeta_empty", "") {
+        eprintln!("skipping xattr test: setxattr unavailable");
+        return;
+    }
+    let snap = snap_path("xattr_cap");
+    dump_to(&dir, &snap);
+    let out = show(&snap, &f);
+    assert!(out.contains("user.fsmeta_test"), "xattr missing:\n{out}");
+    assert!(out.contains("hello"), "xattr value missing:\n{out}");
+    assert!(
+        out.contains("user.fsmeta_empty"),
+        "empty xattr missing:\n{out}"
+    );
+}

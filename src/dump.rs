@@ -387,16 +387,26 @@ fn get_groupname(gid: u32) -> String {
         .unwrap_or_else(|| gid.to_string())
 }
 
-// --- xattrs via raw syscall ---
+// --- xattrs via libc ---
 
-// Known xattr names to try when llistxattr is unavailable (e.g. btrfs)
+// Known xattr names to probe when the filesystem does not support listing
+// (llistxattr returns ENOTSUP/EOPNOTSUPP). Best effort only.
 const KNOWN_XATTRS: &[&str] = &[
     "security.selinux",
     "security.capability",
     "system.posix_acl_access",
     "system.posix_acl_default",
-    "user.fsmeta_marker", // example user xattr
 ];
+
+// llistxattr buffer sizing: names are short, start small and grow on
+// ERANGE.
+const XATTR_LIST_BUF_INIT: usize = 4096;
+const XATTR_LIST_BUF_MAX: usize = 1024 * 1024;
+// lgetxattr buffer sizing: most values are tiny (SELinux labels are
+// ~60 bytes); grow on ERANGE. The kernel caps xattr values far below
+// this.
+const XATTR_VALUE_BUF_INIT: usize = 512;
+const XATTR_VALUE_BUF_MAX: usize = 1024 * 1024;
 
 fn get_all_xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
     let mut xattrs = Vec::new();
@@ -414,46 +424,97 @@ fn get_all_xattrs(path: &Path) -> Vec<(String, Vec<u8>)> {
     xattrs
 }
 
-// Try llistxattr (via the libc symbol, so the correct syscall number is
-// used on every architecture) to list xattr names; fall back to known
-// names when it's unavailable (e.g. btrfs).
-fn list_xattr_names(c_path: &CString) -> Vec<String> {
-    let mut buf = vec![0u8; 4096];
-    let ret: libc::ssize_t = unsafe {
-        libc::llistxattr(
-            c_path.as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len() as libc::size_t,
-        )
-    };
+/// Split an llistxattr buffer (NUL-separated names) into strings. Names
+/// that are not valid UTF-8 are skipped with a warning: record xattr keys
+/// are stored as strings.
+fn parse_xattr_names(buf: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in buf.split(|b| *b == 0) {
+        if name.is_empty() {
+            continue;
+        }
+        match std::str::from_utf8(name) {
+            Ok(s) => names.push(s.to_string()),
+            Err(_) => eprintln!("warning: skipping xattr with non-UTF-8 name"),
+        }
+    }
+    names
+}
 
-    if ret > 0 {
-        let names_str = unsafe { std::str::from_utf8_unchecked(&buf[..ret as usize]) };
-        names_str
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
-    } else {
-        KNOWN_XATTRS.iter().map(|s| s.to_string()).collect()
+/// List xattr names via llistxattr (the libc symbol, so the correct
+/// syscall number is used on every architecture), growing the buffer on
+/// ERANGE. On filesystems that do not support listing, fall back to a
+/// set of well-known names; other errors are reported and yield no names.
+fn list_xattr_names(c_path: &CString) -> Vec<String> {
+    let mut size = XATTR_LIST_BUF_INIT;
+    loop {
+        let mut buf = vec![0u8; size];
+        let ret: libc::ssize_t = unsafe {
+            libc::llistxattr(
+                c_path.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len() as libc::size_t,
+            )
+        };
+        if ret >= 0 {
+            return parse_xattr_names(&buf[..ret as usize]);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ERANGE) if size < XATTR_LIST_BUF_MAX => {
+                size = (size * 4).min(XATTR_LIST_BUF_MAX);
+            }
+            // ENOTSUP == EOPNOTSUPP on Linux
+            Some(libc::ENOTSUP) => {
+                return KNOWN_XATTRS.iter().map(|s| s.to_string()).collect();
+            }
+            _ => {
+                eprintln!(
+                    "warning: llistxattr failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                return Vec::new();
+            }
+        }
     }
 }
 
+/// Read one xattr value, growing the buffer on ERANGE. An empty value is
+/// a valid xattr and is returned as an empty Vec; only genuine failures
+/// (including a value that vanished between listing and read, ENODATA)
+/// yield None.
 fn read_xattr(c_path: &CString, name: &str) -> Option<Vec<u8>> {
     let c_name = CString::new(name.as_bytes()).ok()?;
-    let mut val_buf = vec![0u8; 65536];
-    let val_ret = unsafe {
-        libc::lgetxattr(
-            c_path.as_ptr(),
-            c_name.as_ptr() as *mut libc::c_char,
-            val_buf.as_mut_ptr() as *mut libc::c_void,
-            val_buf.len() as libc::size_t,
-        )
-    };
-    if val_ret > 0 {
-        Some(val_buf[..val_ret as usize].to_vec())
-    } else {
-        None
+    let mut size = XATTR_VALUE_BUF_INIT;
+    loop {
+        let mut buf = vec![0u8; size];
+        let ret = unsafe {
+            libc::lgetxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr() as *mut libc::c_char,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len() as libc::size_t,
+            )
+        };
+        if ret >= 0 {
+            return Some(buf[..ret as usize].to_vec());
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ERANGE) if size < XATTR_VALUE_BUF_MAX => {
+                size = (size * 4).min(XATTR_VALUE_BUF_MAX);
+            }
+            Some(libc::ENODATA) | Some(libc::ENOTSUP) => {
+                // value vanished or namespace unsupported: not an error
+                return None;
+            }
+            _ => {
+                eprintln!(
+                    "warning: lgetxattr({}) failed: {}",
+                    name,
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+        }
     }
 }
 
@@ -752,6 +813,34 @@ mod tests {
         for (flags, expected) in cases {
             assert_eq!(flags_to_attrs(flags), expected, "flags={flags:#x}");
         }
+    }
+
+    #[test]
+    fn parse_xattr_names_splits_nul_separated() {
+        let buf = b"user.a\0user.b\0security.selinux\0";
+        assert_eq!(
+            parse_xattr_names(buf),
+            vec![
+                "user.a".to_string(),
+                "user.b".to_string(),
+                "security.selinux".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_xattr_names_edge_cases() {
+        // empty input, stray/duplicate NULs
+        assert_eq!(parse_xattr_names(b""), Vec::<String>::new());
+        assert_eq!(
+            parse_xattr_names(b"\0user.a\0\0"),
+            vec!["user.a".to_string()]
+        );
+        // non-UTF-8 names are skipped, valid ones kept
+        assert_eq!(
+            parse_xattr_names(b"\xff\xfe\0user.ok\0"),
+            vec!["user.ok".to_string()]
+        );
     }
 
     /// FS_IOC_GETFLAGS must be _IOR('f', 1, long): the ioctl magic is 'f'
