@@ -397,16 +397,23 @@ fn read_xattr(c_path: &CString, name: &str) -> Option<Vec<u8>> {
 
 // --- lsattr via ioctl ---
 
-// FS_IOC_GETFLAGS = _IOW('f', 1, unsigned long) = 0x80084501 on x86_64
-const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_4501;
+// FS_IOC_GETFLAGS = _IOR('f', 1, long). The size field of an ioctl number
+// encodes sizeof(long), so it differs between 32- and 64-bit ABIs; compute
+// it per-architecture instead of hardcoding one value.
+const FS_IOC_GETFLAGS: libc::c_ulong = {
+    let size = std::mem::size_of::<libc::c_long>() as libc::c_ulong;
+    (2 << 30) | (size << 16) | ((b'f' as libc::c_ulong) << 8) | 1
+};
 
-// ext4/btrfs file flags (from <linux/fs.h>)
-const FS_SECRM_FL: u64 = 0x0001;
-const FS_NOCOW_FL: u64 = 0x0002;
-const FS_COMPR_FL: u64 = 0x0004;
-const FS_APPEND_FL: u64 = 0x0040;
-const FS_NODIRSYNC_FL: u64 = 0x0080;
-const FS_NOATIME_FL: u64 = 0x0100;
+// Inode flags from <linux/fs.h> (stable UAPI values), restricted to the
+// letters defined for the `file_attrs` field in FORMAT.md.
+const FS_UNRM_FL: u64 = 0x0000_0002;       // undelete
+const FS_COMPR_FL: u64 = 0x0000_0004;     // compressed
+const FS_IMMUTABLE_FL: u64 = 0x0000_0010; // immutable
+const FS_APPEND_FL: u64 = 0x0000_0020;    // append only
+const FS_NODUMP_FL: u64 = 0x0000_0040;    // no dump
+const FS_NOATIME_FL: u64 = 0x0000_0080;   // do not update atime
+const FS_NOCOW_FL: u64 = 0x0080_0000;     // btrfs: do not copy-on-write
 
 fn get_lsattr(path: &Path) -> String {
     let mut attrs = String::new();
@@ -432,20 +439,23 @@ fn get_lsattr(path: &Path) -> String {
     if flags & FS_APPEND_FL != 0 {
         attrs.push('a');
     }
+    if flags & FS_NOATIME_FL != 0 {
+        attrs.push('A');
+    }
     if flags & FS_COMPR_FL != 0 {
         attrs.push('c');
     }
-    if flags & FS_NODIRSYNC_FL != 0 {
+    if flags & FS_NODUMP_FL != 0 {
         attrs.push('d');
     }
-    if flags & FS_SECRM_FL != 0 {
+    if flags & FS_IMMUTABLE_FL != 0 {
         attrs.push('i');
     }
     if flags & FS_NOCOW_FL != 0 {
         attrs.push('S');
     }
-    if flags & FS_NOATIME_FL != 0 {
-        attrs.push('A');
+    if flags & FS_UNRM_FL != 0 {
+        attrs.push('u');
     }
 
     attrs
@@ -624,5 +634,27 @@ mod tests {
         let excludes = vec!["/proc".to_string(), "/sys".to_string()];
         assert!(!is_excluded("/home/user/file", &excludes));
         assert!(!is_excluded("/procfs", &excludes));
+    }
+
+    /// FS_IOC_GETFLAGS must be _IOR('f', 1, long): the ioctl magic is 'f'
+    /// (0x66), not 'E' (0x45), and the size field tracks sizeof(long).
+    #[test]
+    fn fs_ioc_getflags_matches_kernel_uapi() {
+        // On 64-bit Linux (long = 8 bytes) this is 0x8008_6601.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(FS_IOC_GETFLAGS, 0x8008_6601);
+    }
+
+    /// Pin the inode flag constants to the <linux/fs.h> UAPI values; the
+    /// previously hardcoded values did not match the kernel headers.
+    #[test]
+    fn inode_flag_constants_match_linux_fs_h() {
+        assert_eq!(FS_UNRM_FL, 0x0000_0002);
+        assert_eq!(FS_COMPR_FL, 0x0000_0004);
+        assert_eq!(FS_IMMUTABLE_FL, 0x0000_0010);
+        assert_eq!(FS_APPEND_FL, 0x0000_0020);
+        assert_eq!(FS_NODUMP_FL, 0x0000_0040);
+        assert_eq!(FS_NOATIME_FL, 0x0000_0080);
+        assert_eq!(FS_NOCOW_FL, 0x0080_0000);
     }
 }

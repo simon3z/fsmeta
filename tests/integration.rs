@@ -922,3 +922,48 @@ fn dump_snapshot_order_with_prefix_collision() {
         conf_pos
     );
 }
+
+// --- lsattr (inode flags via FS_IOC_GETFLAGS) ---
+
+/// Regression test for the lsattr feature: flags set with chattr must be
+/// captured through FS_IOC_GETFLAGS. Requires passwordless sudo and a
+/// filesystem that supports inode flags; skips otherwise.
+#[test]
+fn lsattr_flags_are_captured() {
+    let dir = tmpdir("lsattr");
+    let f = dir.join("flags.txt");
+
+    // chattr +i/+a need CAP_LINUX_IMMUTABLE; try passwordless sudo and skip
+    // the test when it is unavailable.
+    let chattr = |args: &[&str]| {
+        Command::new("sudo")
+            .args(["-n", "chattr"])
+            .args(args)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
+    // Clear leftovers from a previous failed run: an immutable file resists
+    // directory cleanup, which would break later runs.
+    let _ = chattr(&["-ia", f.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&f);
+    std::fs::write(&f, b"x").unwrap();
+    if !chattr(&["+ia", f.to_str().unwrap()]) {
+        eprintln!("skipping lsattr test: chattr unavailable");
+        return;
+    }
+
+    let snap = snap_path("lsattr");
+    dump_to(&dir, &snap);
+    let out = show(&snap, &f);
+    assert!(
+        out.contains("Attrs:   ai"),
+        "flags not captured (expected 'ai'):\n{out}"
+    );
+
+    assert!(
+        chattr(&["-ia", f.to_str().unwrap()]),
+        "failed to clear inode flags"
+    );
+}
