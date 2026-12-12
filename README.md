@@ -125,7 +125,7 @@ fsmeta list baseline.fs --count
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--grep=PATTERN` | — | Keep paths equal to or under this prefix, component-wise (repeatable) |
-| `--count` | off | Show file count only |
+| `--count` | off | Show the count of matching records only |
 
 ## Diff Output Format
 
@@ -224,6 +224,10 @@ $ fsmeta list baseline.fs --count
 ## Snapshot Format
 
 Binary, versioned, extensible. See [FORMAT.md](FORMAT.md) for the full spec.
+
+Snapshots are built for streaming: `dump`, `show`, `list`, `diff`, and
+`compare` never load a whole snapshot into memory, so diffing snapshots of
+entire filesystems (millions of records) costs only a few MB of RAM.
 
 ## License
 

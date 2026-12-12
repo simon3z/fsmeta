@@ -124,17 +124,28 @@ fn stream_dump_records(rx: &std::sync::mpsc::Receiver<crate::record::FileRecord>
 }
 
 fn cmd_compare(args: &cli::CompareArgs) -> Result<()> {
-    let full_baseline = format::read_snapshot(&args.snapshot_a)?;
     let live_roots = dump::canon_roots(&args.live_paths);
 
     // User excludes apply to BOTH the live walk and the baseline, so
     // excluded subtrees can never appear as "missing" leftovers.
     let excludes = args.exclude.clone();
+    let full_scope = live_roots.iter().any(|r| r == "/");
 
-    // Filter baseline to live roots and excluded subtrees (preserves sort order)
-    let baseline = filter_baseline(&full_baseline, &live_roots, &excludes);
+    // Stream the baseline, keeping only records under the live roots and
+    // not excluded (relative DFS order preserved). The baseline is never
+    // held in memory as a whole.
+    let baseline = compare::FilteredSource::new(format::open_snapshot(&args.snapshot_a)?, {
+        let live_roots = live_roots.clone();
+        let excludes = excludes.clone();
+        move |record: &crate::record::FileRecord| {
+            let in_scope = full_scope
+                || live_roots
+                    .iter()
+                    .any(|root| dump::path_matches_prefix(&record.path, root));
+            in_scope && !dump::is_excluded(&record.path, &excludes)
+        }
+    });
 
-    let mut mc = compare::MergeCompare::new(baseline);
     let config = dump::WalkConfig {
         paths: live_roots,
         excludes,
@@ -143,47 +154,25 @@ fn cmd_compare(args: &cli::CompareArgs) -> Result<()> {
         verbose: false,
     };
 
-    // Stream live records (same DFS order as baseline), merge and emit
+    // Stream live records (same DFS order as the baseline) and merge the
+    // two lazily, emitting each line as it is produced.
     let rx = dump::walk_stream(&config)?;
-    while let Ok(record) = rx.recv() {
-        for line in mc.process(&record, args.verbose) {
-            println!("{}", line);
-        }
-    }
-    for line in mc.finish() {
-        println!("{}", line);
-    }
-
-    Ok(())
-}
-
-/// Keep baseline records that are under one of the live roots and not
-/// excluded. Preserves snapshot (global DFS) order.
-fn filter_baseline(
-    full_baseline: &[crate::record::FileRecord],
-    live_roots: &[String],
-    excludes: &[String],
-) -> Vec<crate::record::FileRecord> {
-    let full_scope = live_roots.iter().any(|r| r == "/");
-    full_baseline
-        .iter()
-        .filter(|r| {
-            let in_scope = full_scope
-                || live_roots
-                    .iter()
-                    .any(|root| dump::path_matches_prefix(&r.path, root));
-            in_scope && !dump::is_excluded(&r.path, excludes)
-        })
-        .cloned()
-        .collect()
+    compare::merge_streams(
+        baseline,
+        compare::ChannelSource::new(rx),
+        args.verbose,
+        &mut |line| println!("{}", line),
+    )
 }
 
 fn cmd_diff(args: &cli::DiffArgs) -> Result<()> {
-    let lines = compare::diff_snapshots(&args.snapshot_a, &args.snapshot_b, args.verbose)?;
-    for line in lines {
-        println!("{}", line);
-    }
-    Ok(())
+    // Stream both snapshots and merge lazily: neither needs to fit in
+    // memory, and lines are emitted as they are produced.
+    let baseline = format::open_snapshot(&args.snapshot_a)?;
+    let current = format::open_snapshot(&args.snapshot_b)?;
+    compare::merge_streams(baseline, current, args.verbose, &mut |line| {
+        println!("{}", line)
+    })
 }
 
 fn cmd_show(args: &cli::ShowArgs) -> Result<()> {

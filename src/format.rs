@@ -409,19 +409,6 @@ impl<R: Read> SnapshotReader<R> {
     }
 }
 
-/// Read a full snapshot from a file path (or "-" for stdin) into memory.
-///
-/// Prefer [`open_snapshot`] for anything large: this holds every record
-/// at once.
-pub fn read_snapshot(path: &str) -> Result<Vec<FileRecord>> {
-    let mut reader = open_snapshot(path)?;
-    let mut records = Vec::new();
-    while let Some(record) = reader.next_record()? {
-        records.push(record);
-    }
-    Ok(records)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,7 +604,7 @@ mod tests {
         let path = dir.path().join("bad.fs");
         std::fs::write(&path, &buf).unwrap();
 
-        let result = read_snapshot(path.to_str().unwrap());
+        let result = read_snapshot_path(path.to_str().unwrap());
         assert!(result.is_err());
         let err = format!("{}", result.err().unwrap());
         assert!(
@@ -654,8 +641,13 @@ mod tests {
         let path = dir.path().join("dup.fs");
         std::fs::write(&path, &buf).unwrap();
 
-        let result = read_snapshot(path.to_str().unwrap());
+        let result = read_snapshot_path(path.to_str().unwrap());
         assert!(result.is_err());
+    }
+
+    /// Read a snapshot file into memory (test helper).
+    fn read_snapshot_path(path: &str) -> Result<Vec<FileRecord>> {
+        drain(open_snapshot(path)?)
     }
 
     /// Write `buf` to a temp file and read it back as a snapshot.
@@ -663,7 +655,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snap.fs");
         std::fs::write(&path, buf).unwrap();
-        read_snapshot(path.to_str().unwrap())
+        read_snapshot_path(path.to_str().unwrap())
     }
 
     /// Craft a snapshot with the given (tag, value) fields in one record.

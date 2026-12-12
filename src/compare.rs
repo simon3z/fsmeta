@@ -5,61 +5,139 @@ use std::collections::HashMap;
 
 use crate::record::{FileRecord, FileType};
 
-/// Streaming compare: merges live/current records against a baseline in DFS order.
-/// Both sides must be in the same DFS walk order (pre-order, sorted siblings).
-pub struct MergeCompare {
-    baseline: Vec<FileRecord>,
-    cursor: usize,
+/// A lazily-consumed stream of records in DFS walk order (pre-order,
+/// sorted siblings). Each `next_record` call yields at most one
+/// record, so a merge over two sources never needs either side to fit
+/// in memory.
+pub trait RecordSource {
+    /// The next record, or `None` when the stream is exhausted.
+    fn next_record(&mut self) -> Result<Option<FileRecord>>;
 }
 
-impl MergeCompare {
-    /// Create from a baseline in DFS order.
-    pub fn new(baseline: Vec<FileRecord>) -> Self {
-        MergeCompare {
-            baseline,
-            cursor: 0,
+impl<R: std::io::Read> RecordSource for crate::format::SnapshotReader<R> {
+    fn next_record(&mut self) -> Result<Option<FileRecord>> {
+        crate::format::SnapshotReader::next_record(self)
+    }
+}
+
+/// A record source that drops records failing `keep`, preserving the
+/// relative (DFS) order of the rest.
+pub struct FilteredSource<S> {
+    source: S,
+    keep: Box<dyn Fn(&FileRecord) -> bool>,
+}
+
+impl<S: RecordSource> FilteredSource<S> {
+    pub fn new<F>(source: S, keep: F) -> Self
+    where
+        F: Fn(&FileRecord) -> bool + 'static,
+    {
+        Self {
+            source,
+            keep: Box::new(keep),
         }
     }
+}
 
-    /// Process one live/current record. Returns diff lines for any missing
-    /// baseline records (emitted first) plus a change/leftover line if applicable.
-    pub fn process(&mut self, record: &FileRecord, verbose: bool) -> Vec<String> {
-        let mut lines = Vec::new();
-        // Advance cursor: emit baseline records that come before this live record
-        // in DFS order (i.e., they are in a subtree the live walk has left).
-        while self.cursor < self.baseline.len()
-            && crate::format::dfs_after(&self.baseline[self.cursor].path, &record.path)
-        {
-            let missing_path = &self.baseline[self.cursor].path;
-            lines.push(format!("-{}  {}", ".............", missing_path));
-            self.cursor += 1;
-        }
-        // Check for match or leftover
-        if self.cursor < self.baseline.len() && self.baseline[self.cursor].path == record.path {
-            let base = &self.baseline[self.cursor];
-            if let Some(line) = change_line(base, record, verbose) {
-                lines.push(line);
+impl<S: RecordSource> RecordSource for FilteredSource<S> {
+    fn next_record(&mut self) -> Result<Option<FileRecord>> {
+        loop {
+            match self.source.next_record()? {
+                Some(record) if (self.keep)(&record) => return Ok(Some(record)),
+                Some(_) => continue,
+                None => return Ok(None),
             }
-            self.cursor += 1;
-        } else {
-            // Not in baseline: leftover (new file)
-            lines.push(format!("!{}  {}", ".............", record.path));
         }
-        lines
     }
+}
 
-    /// After the stream is exhausted, emit remaining missing files.
-    pub fn finish(&mut self) -> Vec<String> {
-        let mut lines = Vec::new();
-        while self.cursor < self.baseline.len() {
-            lines.push(format!(
-                "-{}  {}",
-                ".............", self.baseline[self.cursor].path
-            ));
-            self.cursor += 1;
-        }
-        lines
+/// A record source backed by the dump walk's output channel. A closed
+/// channel (walk finished, or the receiver dropped) ends the stream.
+pub struct ChannelSource {
+    rx: std::sync::mpsc::Receiver<FileRecord>,
+}
+
+impl ChannelSource {
+    pub fn new(rx: std::sync::mpsc::Receiver<FileRecord>) -> Self {
+        Self { rx }
     }
+}
+
+impl RecordSource for ChannelSource {
+    fn next_record(&mut self) -> Result<Option<FileRecord>> {
+        Ok(self.rx.recv().ok())
+    }
+}
+
+/// Merge two DFS-ordered record streams, emitting diff lines through
+/// `emit` as they are produced.
+///
+/// Both sides are consumed lazily — at most one record from each side is
+/// held at a time — so neither needs to fit in memory. Baseline records
+/// the current side never reaches are missing (`-`), current records
+/// with no baseline counterpart are leftover (`!`), and matched records
+/// report their differences (or nothing when unchanged).
+pub fn merge_streams<B, C>(
+    mut baseline: B,
+    mut current: C,
+    verbose: bool,
+    emit: &mut impl FnMut(String),
+) -> Result<()>
+where
+    B: RecordSource,
+    C: RecordSource,
+{
+    let mut base = baseline.next_record()?;
+    let mut curr = current.next_record()?;
+    loop {
+        // Move the held records out so each arm can decide whether to
+        // consume, put back, or advance a side.
+        let (b, c) = (base.take(), curr.take());
+        match (b, c) {
+            (Some(b), Some(c)) => {
+                if crate::format::dfs_after(&b.path, &c.path) {
+                    // Baseline record strictly before the current one:
+                    // the current walk passed its position without it.
+                    emit_missing(emit, &b.path);
+                    base = baseline.next_record()?;
+                    curr = Some(c);
+                } else if crate::format::dfs_after(&c.path, &b.path) {
+                    // Current record strictly after the baseline record:
+                    // no baseline counterpart → leftover.
+                    emit_leftover(emit, &c.path);
+                    base = Some(b);
+                    curr = current.next_record()?;
+                } else {
+                    // Same path: report any differences.
+                    if let Some(line) = change_line(&b, &c, verbose) {
+                        emit(line);
+                    }
+                    base = baseline.next_record()?;
+                    curr = current.next_record()?;
+                }
+            }
+            (Some(b), None) => {
+                // Current stream exhausted: every remaining baseline
+                // record is missing.
+                emit_missing(emit, &b.path);
+                base = baseline.next_record()?;
+            }
+            (None, Some(c)) => {
+                emit_leftover(emit, &c.path);
+                curr = current.next_record()?;
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
+}
+
+fn emit_missing(emit: &mut impl FnMut(String), path: &str) {
+    emit(format!("-{}  {}", ".............", path));
+}
+
+fn emit_leftover(emit: &mut impl FnMut(String), path: &str) {
+    emit(format!("!{}  {}", ".............", path));
 }
 
 /// One diff line for a record that appears in both baseline and current,
@@ -302,19 +380,6 @@ fn xattr_map(r: &FileRecord) -> HashMap<&str, &Vec<u8>> {
     r.xattrs.iter().map(|(k, v)| (k.as_str(), v)).collect()
 }
 
-/// Diff two snapshot files.
-pub fn diff_snapshots(path_a: &str, path_b: &str, verbose: bool) -> Result<Vec<String>> {
-    let baseline = crate::format::read_snapshot(path_a)?;
-    let current = crate::format::read_snapshot(path_b)?;
-    let mut mc = MergeCompare::new(baseline);
-    let mut lines: Vec<String> = Vec::new();
-    for record in &current {
-        lines.extend(mc.process(record, verbose));
-    }
-    lines.extend(mc.finish());
-    Ok(lines)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +406,15 @@ mod tests {
         }
     }
 
+    /// Minimal directory record.
+    fn dir(path: &str) -> FileRecord {
+        FileRecord {
+            path: path.to_string(),
+            file_type: FileType::Directory,
+            ..Default::default()
+        }
+    }
+
     fn flag_at(flags: &str, pos: usize) -> char {
         flags.chars().nth(pos).unwrap()
     }
@@ -350,56 +424,84 @@ mod tests {
         line[1..14].chars().take(13).collect()
     }
 
+    /// In-memory record source for testing the streaming merge.
+    struct VecSource(std::vec::IntoIter<FileRecord>);
+
+    impl RecordSource for VecSource {
+        fn next_record(&mut self) -> Result<Option<FileRecord>> {
+            Ok(self.0.next())
+        }
+    }
+
+    /// Run the streaming merge over in-memory vectors, collecting lines.
+    fn merge_lines(
+        baseline: Vec<FileRecord>,
+        current: Vec<FileRecord>,
+        verbose: bool,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        merge_streams(
+            VecSource(baseline.into_iter()),
+            VecSource(current.into_iter()),
+            verbose,
+            &mut |line| lines.push(line),
+        )
+        .unwrap();
+        lines
+    }
+
     #[test]
     fn merge_detects_leftover_and_changed() {
-        // Flat structure: all at same depth
+        // Flat structure: all at same depth. /a unchanged, /b changed,
+        // /c missing from the current side, /d a leftover.
         let baseline = vec![reg("/a", 100), reg("/b", 200), reg("/c", 300)];
-        let mut mc = MergeCompare::new(baseline);
-
-        assert!(mc.process(&reg("/a", 100), false).is_empty());
-
-        let lines = mc.process(&reg("/b", 999), false);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with(" s"), "got: {}", lines[0]);
-
-        let lines = mc.process(&reg("/d", 400), false);
-        // /c is missing, /d is leftover
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with('-') && lines[0].contains("/c"));
-        assert!(lines[1].starts_with('!') && lines[1].contains("/d"));
-        assert!(mc.finish().is_empty());
+        let lines = merge_lines(
+            baseline,
+            vec![reg("/a", 100), reg("/b", 999), reg("/d", 400)],
+            false,
+        );
+        assert_eq!(lines.len(), 3, "got: {:?}", lines);
+        assert!(
+            lines[0].starts_with(" s") && lines[0].contains("/b"),
+            "got: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with('-') && lines[1].contains("/c"),
+            "got: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with('!') && lines[2].contains("/d"),
+            "got: {}",
+            lines[2]
+        );
     }
 
     #[test]
     fn merge_no_changes_no_missing() {
-        let baseline = vec![reg("/a", 100)];
-        let mut mc = MergeCompare::new(baseline);
-
-        assert!(mc.process(&reg("/a", 100), false).is_empty());
-        assert!(mc.finish().is_empty());
+        let lines = merge_lines(vec![reg("/a", 100)], vec![reg("/a", 100)], false);
+        assert!(lines.is_empty(), "got: {:?}", lines);
     }
 
     #[test]
     fn merge_empty_baseline_all_leftovers() {
-        let baseline: Vec<FileRecord> = Vec::new();
-        let mut mc = MergeCompare::new(baseline);
-
-        let lines = mc.process(&reg("/a", 100), false);
+        let lines = merge_lines(Vec::new(), vec![reg("/a", 100)], false);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with('!'));
-        assert!(mc.finish().is_empty());
     }
 
     #[test]
-    fn merge_all_missing_emitted_in_finish() {
-        let baseline = vec![reg("/a", 2), reg("/m", 3), reg("/z", 1)];
-        let mut mc = MergeCompare::new(baseline);
-
-        let missing = mc.finish();
-        assert_eq!(missing.len(), 3);
-        assert!(missing[0].contains("/a"));
-        assert!(missing[1].contains("/m"));
-        assert!(missing[2].contains("/z"));
+    fn merge_all_missing_when_current_empty() {
+        let lines = merge_lines(
+            vec![reg("/a", 2), reg("/m", 3), reg("/z", 1)],
+            Vec::new(),
+            false,
+        );
+        assert_eq!(lines.len(), 3, "got: {:?}", lines);
+        assert!(lines[0].contains("/a"));
+        assert!(lines[1].contains("/m"));
+        assert!(lines[2].contains("/z"));
     }
 
     #[test]
@@ -408,15 +510,13 @@ mod tests {
         base.user = "root".into();
         base.group = "wheel".into();
         base.mode = 0o644;
-        let baseline = vec![base];
-        let mut mc = MergeCompare::new(baseline);
 
         let mut live = reg("/f", 200);
         live.user = "www".into();
         live.group = "www".into();
         live.mode = 0o755;
 
-        let lines = mc.process(&live, false);
+        let lines = merge_lines(vec![base], vec![live], false);
         assert_eq!(lines.len(), 1);
         let flags = extract_flags(&lines[0]);
         assert!(flags.contains('s'));
@@ -427,17 +527,13 @@ mod tests {
 
     #[test]
     fn merge_type_change_detected() {
-        let baseline = vec![reg("/f", 100)];
-        let mut mc = MergeCompare::new(baseline);
-
         let live = FileRecord {
             path: "/f".into(),
             file_type: FileType::Symlink,
             symlink_target: Some("/target".into()),
             ..Default::default()
         };
-
-        let lines = mc.process(&live, false);
+        let lines = merge_lines(vec![reg("/f", 100)], vec![live], false);
         assert_eq!(lines.len(), 1);
         let flags = extract_flags(&lines[0]);
         assert!(flags.ends_with('F'));
@@ -449,15 +545,13 @@ mod tests {
     #[test]
     fn verbose_symlink_detail_matches_flag() {
         // file → symlink: F flag, no S flag, no S detail
-        let baseline = vec![reg("/f", 100)];
-        let mut mc = MergeCompare::new(baseline);
         let live = FileRecord {
             path: "/f".into(),
             file_type: FileType::Symlink,
             symlink_target: Some("/target".into()),
             ..Default::default()
         };
-        let lines = mc.process(&live, true);
+        let lines = merge_lines(vec![reg("/f", 100)], vec![live], true);
         assert_eq!(lines.len(), 1);
         let flags = extract_flags(&lines[0]);
         assert!(flags.ends_with('F'), "got: {}", lines[0]);
@@ -472,14 +566,13 @@ mod tests {
         };
         a.file_type = FileType::Symlink;
         a.symlink_target = Some("/a".into());
-        let mut mc2 = MergeCompare::new(vec![a]);
         let mut b = FileRecord {
             path: "/l".into(),
             ..Default::default()
         };
         b.file_type = FileType::Symlink;
         b.symlink_target = Some("/b".into());
-        let lines = mc2.process(&b, true);
+        let lines = merge_lines(vec![a], vec![b], true);
         assert_eq!(lines.len(), 1);
         let flags = extract_flags(&lines[0]);
         assert!(flags.contains('S'), "got: {}", lines[0]);
@@ -488,10 +581,7 @@ mod tests {
 
     #[test]
     fn merge_verbose_output_includes_details() {
-        let baseline = vec![reg("/f", 100)];
-        let mut mc = MergeCompare::new(baseline);
-
-        let lines = mc.process(&reg("/f", 200), true);
+        let lines = merge_lines(vec![reg("/f", 100)], vec![reg("/f", 200)], true);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("s:100\u{2192}200"));
     }
@@ -499,69 +589,56 @@ mod tests {
     #[test]
     fn merge_directory_tree_structure() {
         // DFS order: /home/user, /home/user/a.txt, /home/user/b.txt, /home/user/c.txt
+        // Live: dir + a.txt match; b.txt missing; c.txt changed; d.txt leftover.
         let baseline = vec![
-            FileRecord {
-                path: "/home/user".into(),
-                file_type: FileType::Directory,
-                ..Default::default()
-            },
+            dir("/home/user"),
             reg("/home/user/a.txt", 1),
             reg("/home/user/b.txt", 2),
             reg("/home/user/c.txt", 3),
         ];
-        let mut mc = MergeCompare::new(baseline);
-
-        // Directory matches
-        let dir_record = FileRecord {
-            path: "/home/user".into(),
-            file_type: FileType::Directory,
-            ..Default::default()
-        };
-        assert!(mc.process(&dir_record, false).is_empty());
-
-        assert!(mc.process(&reg("/home/user/a.txt", 1), false).is_empty());
-
-        // b.txt is missing, c.txt changed
-        let lines = mc.process(&reg("/home/user/c.txt", 99), false);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("/home/user/b.txt") && lines[0].starts_with('-'));
-        assert!(lines[1].contains("/home/user/c.txt"));
-
-        // d.txt is leftover
-        let lines = mc.process(&reg("/home/user/d.txt", 4), false);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with('!'));
-        assert!(mc.finish().is_empty());
+        let lines = merge_lines(
+            baseline,
+            vec![
+                dir("/home/user"),
+                reg("/home/user/a.txt", 1),
+                reg("/home/user/c.txt", 99),
+                reg("/home/user/d.txt", 4),
+            ],
+            false,
+        );
+        assert_eq!(lines.len(), 3, "got: {:?}", lines);
+        assert!(
+            lines[0].contains("/home/user/b.txt") && lines[0].starts_with('-'),
+            "got: {}",
+            lines[0]
+        );
+        assert!(lines[1].contains("/home/user/c.txt"), "got: {}", lines[1]);
+        assert!(
+            lines[2].starts_with('!') && lines[2].contains("/home/user/d.txt"),
+            "got: {}",
+            lines[2]
+        );
     }
 
     /// Test the prefix-collision case: journal/ vs journal.conf
     #[test]
     fn merge_dfs_order_prefix_collision() {
         // DFS order: journal (dir), journal/profile (file), journal.conf (file)
-        let baseline = vec![
-            FileRecord {
-                path: "/etc/journal".into(),
-                file_type: FileType::Directory,
-                ..Default::default()
-            },
-            reg("/etc/journal/profile", 10),
-            reg("/etc/journal.conf", 20),
-        ];
-        let mut mc = MergeCompare::new(baseline);
-
         // All match — no diffs
-        let dir = FileRecord {
-            path: "/etc/journal".into(),
-            file_type: FileType::Directory,
-            ..Default::default()
-        };
-        assert!(mc.process(&dir, false).is_empty());
-
-        assert!(mc
-            .process(&reg("/etc/journal/profile", 10), false)
-            .is_empty());
-        assert!(mc.process(&reg("/etc/journal.conf", 20), false).is_empty());
-        assert!(mc.finish().is_empty());
+        let lines = merge_lines(
+            vec![
+                dir("/etc/journal"),
+                reg("/etc/journal/profile", 10),
+                reg("/etc/journal.conf", 20),
+            ],
+            vec![
+                dir("/etc/journal"),
+                reg("/etc/journal/profile", 10),
+                reg("/etc/journal.conf", 20),
+            ],
+            false,
+        );
+        assert!(lines.is_empty(), "got: {:?}", lines);
     }
 
     /// Test that a missing file inside a directory is detected.
@@ -569,29 +646,18 @@ mod tests {
     fn merge_dfs_missing_in_subdirectory() {
         // DFS order: journal (dir), journal/profile (file), journal.conf (file)
         // Live: journal (dir), journal.conf  (profile missing)
-        let baseline = vec![
-            FileRecord {
-                path: "/etc/journal".into(),
-                file_type: FileType::Directory,
-                ..Default::default()
-            },
-            reg("/etc/journal/profile", 10),
-            reg("/etc/journal.conf", 20),
-        ];
-        let mut mc = MergeCompare::new(baseline);
-
-        let dir = FileRecord {
-            path: "/etc/journal".into(),
-            file_type: FileType::Directory,
-            ..Default::default()
-        };
-        assert!(mc.process(&dir, false).is_empty());
-
-        // journal.conf: should emit journal/profile as missing, then match journal.conf
-        let lines = mc.process(&reg("/etc/journal.conf", 20), false);
-        assert_eq!(lines.len(), 1);
+        let lines = merge_lines(
+            vec![
+                dir("/etc/journal"),
+                reg("/etc/journal/profile", 10),
+                reg("/etc/journal.conf", 20),
+            ],
+            vec![dir("/etc/journal"), reg("/etc/journal.conf", 20)],
+            false,
+        );
+        // journal/profile missing, then journal.conf matches
+        assert_eq!(lines.len(), 1, "got: {:?}", lines);
         assert!(lines[0].starts_with('-') && lines[0].contains("/profile"));
-        assert!(mc.finish().is_empty());
     }
 
     #[test]
@@ -710,8 +776,7 @@ mod tests {
         b.checksum_skipped = true;
         let flags = compare_flags(&a, &b);
         assert_eq!(flag_at(&flags, 9), '?');
-        let mut mc = MergeCompare::new(vec![a.clone()]);
-        let lines = mc.process(&b, false);
+        let lines = merge_lines(vec![a], vec![b], false);
         assert!(lines.iter().any(|l| l.contains('?')));
     }
 
@@ -827,8 +892,7 @@ mod tests {
     #[test]
     fn compare_missing_file() {
         let baseline = vec![regular("/f", 100, 0o644, b"abc")];
-        let mut mc = MergeCompare::new(baseline);
-        let missing = mc.finish();
+        let missing = merge_lines(baseline, Vec::new(), false);
         assert_eq!(missing.len(), 1);
         assert!(
             missing[0].starts_with('-'),
@@ -839,8 +903,7 @@ mod tests {
 
     #[test]
     fn compare_leftover_file() {
-        let mut mc = MergeCompare::new(Vec::new());
-        let lines = mc.process(&regular("/f", 100, 0o644, b"abc"), false);
+        let lines = merge_lines(Vec::new(), vec![regular("/f", 100, 0o644, b"abc")], false);
         assert_eq!(lines.len(), 1);
         assert!(
             lines[0].starts_with('!'),
@@ -852,9 +915,8 @@ mod tests {
     #[test]
     fn compare_unchanged_not_reported() {
         let a = regular("/f", 100, 0o644, b"abc");
-        let mut mc = MergeCompare::new(vec![a.clone()]);
-        assert!(mc.process(&a, false).is_empty());
-        assert!(mc.finish().is_empty());
+        let lines = merge_lines(vec![a.clone()], vec![a], false);
+        assert!(lines.is_empty(), "got: {:?}", lines);
     }
 
     #[test]
