@@ -1,1 +1,5 @@
 /target
+# rpm-build.sh working directories (left behind when a build is interrupted)
+/rpmbuild
+/vendor
+/.cargo
