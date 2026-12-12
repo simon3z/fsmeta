@@ -293,11 +293,9 @@ pub(crate) fn dfs_after(a: &str, b: &str) -> bool {
     }
 }
 
-/// Read a full snapshot from a file path (or "-" for stdin) into a path → record index.
-pub fn read_snapshot(path: &str) -> Result<Vec<FileRecord>> {
-    let mut reader = BufReader::new(open_snapshot_reader(path)?);
-    check_snapshot_version(&mut reader)?;
-    read_all_records(&mut reader)
+/// Open a snapshot by path (or "-" for stdin) as a streaming reader.
+pub fn open_snapshot(path: &str) -> Result<SnapshotReader<Box<dyn Read>>> {
+    SnapshotReader::new(open_snapshot_reader(path)?)
 }
 
 fn open_snapshot_reader(path: &str) -> Result<Box<dyn Read>> {
@@ -308,73 +306,120 @@ fn open_snapshot_reader(path: &str) -> Result<Box<dyn Read>> {
     }
 }
 
-fn check_snapshot_version(reader: &mut BufReader<Box<dyn Read>>) -> Result<()> {
-    let mut version_buf = [0u8; 2];
-    reader
-        .read_exact(&mut version_buf)
-        .context("read version")?;
-    let version = u16::from_le_bytes(version_buf);
-    if version < 1 {
-        bail!(
-            "unsupported snapshot version {} (pre-v1 snapshots are not readable)",
-            version
-        );
-    }
-    if version > VERSION {
-        bail!("unsupported snapshot version {}", version);
-    }
-    Ok(())
+/// A streaming reader over a snapshot: records are yielded one at a time
+/// in DFS order, so a snapshot of any size can be processed without ever
+/// being held in memory.
+///
+/// The version header is validated on construction. DFS order is
+/// validated as records are yielded. When the record stream ends, the
+/// trailer is validated: a missing trailer is an error (the snapshot was
+/// truncated), and a record-count mismatch is a warning.
+pub struct SnapshotReader<R: Read> {
+    reader: BufReader<R>,
+    prev_path: Option<String>,
+    count: u64,
+    done: bool,
 }
 
-// Read records until trailer or EOF, validating DFS order as we go.
-fn read_all_records(reader: &mut BufReader<Box<dyn Read>>) -> Result<Vec<FileRecord>> {
-    let mut records: Vec<FileRecord> = Vec::new();
-    let mut count = 0u64;
-    let mut trailer_count: Option<u64> = None;
-    while let Some(item) = read_record(reader)? {
-        match item {
-            ReadItem::Record(record) => {
-                count += 1;
+impl<R: Read> SnapshotReader<R> {
+    /// Wrap a reader positioned at the start of a snapshot (version
+    /// header first).
+    pub fn new(reader: R) -> Result<Self> {
+        let mut this = Self {
+            reader: BufReader::new(reader),
+            prev_path: None,
+            count: 0,
+            done: false,
+        };
+        this.check_version()?;
+        Ok(this)
+    }
+
+    /// The next record in DFS order, or `None` once the record stream has
+    /// ended. Reaching the end validates the trailer.
+    pub fn next_record(&mut self) -> Result<Option<FileRecord>> {
+        if self.done {
+            return Ok(None);
+        }
+        match read_record(&mut self.reader)? {
+            Some(ReadItem::Record(record)) => {
                 let record: FileRecord = *record;
-                check_dfs_order(&records, &record)?;
-                records.push(record);
+                self.check_order(&record)?;
+                self.prev_path = Some(record.path.clone());
+                self.count += 1;
+                Ok(Some(record))
             }
-            ReadItem::Trailer(file_count) => {
-                trailer_count = Some(file_count);
-                break;
+            Some(ReadItem::Trailer(file_count)) => {
+                self.done = true;
+                self.check_trailer(file_count);
+                Ok(None)
+            }
+            // EOF without a trailer: the snapshot was cut short.
+            None => {
+                self.done = true;
+                bail!(
+                    "snapshot is truncated: read {} record(s), no trailer found",
+                    self.count
+                );
             }
         }
     }
-    match trailer_count {
-        Some(expected) => check_trailer_count(count, expected),
-        None => bail!(
-            "snapshot is truncated: read {} record(s), no trailer found",
-            count
-        ),
-    }
-    Ok(records)
-}
 
-fn check_dfs_order(records: &[FileRecord], record: &FileRecord) -> Result<()> {
-    if let Some(prev) = records.last() {
-        if !dfs_after(&prev.path, &record.path) {
-            bail!(
-                "snapshot records are not in DFS order at \"{}\" (previous: \"{}\")",
-                record.path,
-                prev.path
+    /// Validate that `record` continues the DFS walk order.
+    fn check_order(&self, record: &FileRecord) -> Result<()> {
+        if let Some(prev) = &self.prev_path {
+            if !dfs_after(prev, &record.path) {
+                bail!(
+                    "snapshot records are not in DFS order at \"{}\" (previous: \"{}\")",
+                    record.path,
+                    prev
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Warn (but do not fail) when the trailer's record count disagrees
+    /// with the number of records actually read.
+    fn check_trailer(&self, file_count: u64) {
+        if file_count != self.count {
+            eprintln!(
+                "warning: snapshot has {} records but trailer says {} (duplicates or corruption?)",
+                self.count, file_count
             );
         }
     }
-    Ok(())
+
+    fn check_version(&mut self) -> Result<()> {
+        let mut version_buf = [0u8; 2];
+        self.reader
+            .read_exact(&mut version_buf)
+            .context("read version")?;
+        let version = u16::from_le_bytes(version_buf);
+        if version < 1 {
+            bail!(
+                "unsupported snapshot version {} (pre-v1 snapshots are not readable)",
+                version
+            );
+        }
+        if version > VERSION {
+            bail!("unsupported snapshot version {}", version);
+        }
+        Ok(())
+    }
 }
 
-fn check_trailer_count(count: u64, expected: u64) {
-    if count != expected {
-        eprintln!(
-            "warning: snapshot has {} records but trailer says {} (duplicates or corruption?)",
-            count, expected
-        );
+/// Read a full snapshot from a file path (or "-" for stdin) into memory.
+///
+/// Prefer [`open_snapshot`] for anything large: this holds every record
+/// at once.
+pub fn read_snapshot(path: &str) -> Result<Vec<FileRecord>> {
+    let mut reader = open_snapshot(path)?;
+    let mut records = Vec::new();
+    while let Some(record) = reader.next_record()? {
+        records.push(record);
     }
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -721,5 +766,78 @@ mod tests {
         assert!(!dfs_after("/etc/journal", "/etc"));
         // Equal: not after (strict)
         assert!(!dfs_after("/a", "/a"));
+    }
+
+    fn rec(path: &str) -> FileRecord {
+        FileRecord {
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+
+    fn snapshot_bytes(records: &[FileRecord], trailer_count: Option<u64>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_header(&mut buf).unwrap();
+        for r in records {
+            write_record(r, &mut buf).unwrap();
+        }
+        if let Some(count) = trailer_count {
+            write_trailer(count, &mut buf).unwrap();
+        }
+        buf
+    }
+
+    fn drain<R: Read>(mut reader: SnapshotReader<R>) -> Result<Vec<FileRecord>> {
+        let mut out = Vec::new();
+        while let Some(record) = reader.next_record()? {
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn streaming_reader_yields_records_in_order() {
+        let bytes = snapshot_bytes(&[rec("/a"), rec("/a/b"), rec("/b")], Some(3));
+        let out = drain(SnapshotReader::new(Cursor::new(bytes)).unwrap()).unwrap();
+        let paths: Vec<&str> = out.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["/a", "/a/b", "/b"]);
+    }
+
+    #[test]
+    fn streaming_reader_rejects_missing_trailer() {
+        let bytes = snapshot_bytes(&[rec("/a")], None);
+        let err = drain(SnapshotReader::new(Cursor::new(bytes)).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("truncated"), "got: {err}");
+    }
+
+    #[test]
+    fn streaming_reader_rejects_out_of_order_records() {
+        let bytes = snapshot_bytes(&[rec("/b"), rec("/a")], Some(2));
+        let err = drain(SnapshotReader::new(Cursor::new(bytes)).unwrap()).unwrap_err();
+        assert!(err.to_string().contains("DFS order"), "got: {err}");
+    }
+
+    #[test]
+    fn streaming_reader_rejects_pre_v1_version() {
+        let mut bytes = snapshot_bytes(&[rec("/a")], Some(1));
+        bytes[0] = 0; // version 0 (pre-v1)
+        bytes[1] = 0;
+        let err = match SnapshotReader::new(Cursor::new(bytes)) {
+            Ok(_) => panic!("expected version rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("unsupported snapshot version 0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn streaming_reader_trailer_mismatch_is_warning_only() {
+        // Trailer claims 5 records but only 1 was written: the record is
+        // still yielded and the mismatch is reported as a warning only.
+        let bytes = snapshot_bytes(&[rec("/a")], Some(5));
+        let out = drain(SnapshotReader::new(Cursor::new(bytes)).unwrap()).unwrap();
+        assert_eq!(out.len(), 1);
     }
 }
