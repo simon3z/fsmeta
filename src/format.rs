@@ -6,7 +6,7 @@
 //! the file count upfront. The trailer at the end provides post-hoc
 //! verification that all records were written.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::io::{BufReader, Read, Write};
 
 use crate::record::{FileRecord, FileType};
@@ -36,6 +36,12 @@ const TAG_CHECKSUM_SKIPPED: u16 = 0x0011;
 const TRAILER_MAGIC: u16 = 0xFE00;
 
 const VERSION: u16 = 1;
+
+/// Refuse implausible field lengths: legitimate values are small (paths
+/// are bounded by PATH_MAX, xattr values by the kernel's limit), so a
+/// larger length indicates corruption or a hostile file, and allocating
+/// it would hand the reader a multi-gigabyte vector.
+const MAX_FIELD_LEN: u32 = 64 * 1024 * 1024;
 
 /// Write the snapshot header (just the version).
 pub fn write_header<W: Write>(w: &mut W) -> Result<()> {
@@ -177,26 +183,61 @@ fn read_value<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>)> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf).context("read length")?;
     let len = u32::from_le_bytes(len_buf);
+    if len > MAX_FIELD_LEN {
+        bail!(
+            "field length {} exceeds the {}-byte limit (corrupt snapshot?)",
+            len,
+            MAX_FIELD_LEN
+        );
+    }
     let mut value = vec![0u8; len as usize];
     r.read_exact(&mut value).context("read value")?;
     Ok((len, value))
 }
 
+/// Read a fixed-width little-endian integer field, rejecting values of
+/// the wrong width instead of panicking.
+fn le_bytes<const N: usize>(value: &[u8], field: &str) -> Result<[u8; N]> {
+    value
+        .try_into()
+        .map_err(|_| anyhow!("{} field has {} bytes, expected {}", field, value.len(), N))
+}
+
+fn le_u32(value: &[u8], field: &str) -> Result<u32> {
+    Ok(u32::from_le_bytes(le_bytes(value, field)?))
+}
+
+fn le_u64(value: &[u8], field: &str) -> Result<u64> {
+    Ok(u64::from_le_bytes(le_bytes(value, field)?))
+}
+
+fn le_i64(value: &[u8], field: &str) -> Result<i64> {
+    Ok(i64::from_le_bytes(le_bytes(value, field)?))
+}
+
+/// Read a single-byte field (file type, perms), rejecting empty values.
+fn byte_field(value: &[u8], field: &str) -> Result<u8> {
+    value
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("{} field is empty", field))
+}
+
 fn parse_field(r: &mut FileRecord, tag: u16, value: &[u8]) -> Result<()> {
     match tag {
         TAG_PATH => r.path = parse_string(value, "path")?,
-        TAG_TYPE => r.file_type = FileType::from(value[0]),
-        TAG_MODE => r.mode = u32::from_le_bytes(value.try_into().unwrap()),
+        TAG_TYPE => r.file_type = FileType::from(byte_field(value, "type")?),
+        TAG_MODE => r.mode = le_u32(value, "mode")?,
         TAG_USER => r.user = parse_string(value, "user")?,
         TAG_GROUP => r.group = parse_string(value, "group")?,
-        TAG_PERMS => r.perms = value[0],
-        TAG_HARDLINKS => r.hardlinks = u32::from_le_bytes(value.try_into().unwrap()),
-        TAG_SIZE => r.size = Some(u64::from_le_bytes(value.try_into().unwrap())),
-        TAG_MTIME => r.mtime = Some(i64::from_le_bytes(value.try_into().unwrap())),
+        TAG_PERMS => r.perms = byte_field(value, "perms")?,
+        TAG_HARDLINKS => r.hardlinks = le_u32(value, "hardlinks")?,
+        TAG_SIZE => r.size = Some(le_u64(value, "size")?),
+        TAG_MTIME => r.mtime = Some(le_i64(value, "mtime")?),
         TAG_CHECKSUM => r.checksum = Some(value.to_vec()),
         TAG_SYMLINK => r.symlink_target = Some(parse_string(value, "symlink_target")?),
-        TAG_DEV_MAJOR => r.dev_major = Some(u32::from_le_bytes(value.try_into().unwrap())),
-        TAG_DEV_MINOR => r.dev_minor = Some(u32::from_le_bytes(value.try_into().unwrap())),
+        TAG_DEV_MAJOR => r.dev_major = Some(le_u32(value, "dev_major")?),
+        TAG_DEV_MINOR => r.dev_minor = Some(le_u32(value, "dev_minor")?),
         TAG_XATTR => parse_xattr(r, value)?,
         TAG_FILE_ATTRS => r.file_attrs = parse_string(value, "file_attrs")?,
         TAG_CHECKSUM_SKIPPED => r.checksum_skipped = true,
@@ -263,6 +304,12 @@ fn check_snapshot_version(reader: &mut BufReader<Box<dyn Read>>) -> Result<()> {
         .read_exact(&mut version_buf)
         .context("read version")?;
     let version = u16::from_le_bytes(version_buf);
+    if version < 1 {
+        bail!(
+            "unsupported snapshot version {} (pre-v1 snapshots are not readable)",
+            version
+        );
+    }
     if version > VERSION {
         bail!("unsupported snapshot version {}", version);
     }
@@ -288,7 +335,13 @@ fn read_all_records(reader: &mut BufReader<Box<dyn Read>>) -> Result<Vec<FileRec
             }
         }
     }
-    check_trailer_count(count, trailer_count);
+    match trailer_count {
+        Some(expected) => check_trailer_count(count, expected),
+        None => bail!(
+            "snapshot is truncated: read {} record(s), no trailer found",
+            count
+        ),
+    }
     Ok(records)
 }
 
@@ -305,14 +358,12 @@ fn check_dfs_order(records: &[FileRecord], record: &FileRecord) -> Result<()> {
     Ok(())
 }
 
-fn check_trailer_count(count: u64, trailer_count: Option<u64>) {
-    if let Some(expected) = trailer_count {
-        if count != expected {
-            eprintln!(
-                "warning: snapshot has {} records but trailer says {} (duplicates or corruption?)",
-                count, expected
-            );
-        }
+fn check_trailer_count(count: u64, expected: u64) {
+    if count != expected {
+        eprintln!(
+            "warning: snapshot has {} records but trailer says {} (duplicates or corruption?)",
+            count, expected
+        );
     }
 }
 
@@ -550,6 +601,99 @@ mod tests {
 
         let result = read_snapshot(path.to_str().unwrap());
         assert!(result.is_err());
+    }
+
+    /// Write `buf` to a temp file and read it back as a snapshot.
+    fn read_snapshot_bytes(buf: &[u8]) -> Result<Vec<FileRecord>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.fs");
+        std::fs::write(&path, buf).unwrap();
+        read_snapshot(path.to_str().unwrap())
+    }
+
+    /// Craft a snapshot with the given (tag, value) fields in one record.
+    fn craft_snapshot(fields: &[(u16, &[u8])], trailer_count: u64) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_header(&mut buf).unwrap();
+        for (tag, value) in fields {
+            write_field(*tag, value, &mut buf).unwrap();
+        }
+        buf.extend_from_slice(&TAG_END.to_le_bytes());
+        write_trailer(trailer_count, &mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn read_snapshot_accepts_empty_snapshot() {
+        let mut buf = Vec::new();
+        write_header(&mut buf).unwrap();
+        write_trailer(0, &mut buf).unwrap();
+        let records = read_snapshot_bytes(&buf).unwrap();
+        assert!(records.is_empty());
+    }
+
+    #[test]
+    fn read_snapshot_rejects_truncated_snapshot() {
+        // Header + one record, but no trailer: the dump was interrupted.
+        let mut buf = Vec::new();
+        write_header(&mut buf).unwrap();
+        write_record(
+            &FileRecord {
+                path: "/a".into(),
+                ..Default::default()
+            },
+            &mut buf,
+        )
+        .unwrap();
+
+        let err = format!("{}", read_snapshot_bytes(&buf).err().unwrap());
+        assert!(err.contains("truncated"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn read_snapshot_rejects_empty_file() {
+        let err = format!("{}", read_snapshot_bytes(b"").err().unwrap());
+        assert!(err.contains("version"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn read_snapshot_rejects_wrong_field_width() {
+        // mode is a 4-byte field; a 2-byte value must be rejected, not panic
+        let buf = craft_snapshot(&[(TAG_MODE, &[0x24, 0x00])], 1);
+        let err = format!("{}", read_snapshot_bytes(&buf).err().unwrap());
+        assert!(err.contains("mode"), "unexpected error: {}", err);
+        assert!(err.contains("expected 4"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn read_snapshot_rejects_empty_single_byte_field() {
+        // type is a 1-byte field; an empty value must be rejected
+        let buf = craft_snapshot(&[(TAG_TYPE, b"")], 1);
+        let err = format!("{}", read_snapshot_bytes(&buf).err().unwrap());
+        assert!(err.contains("type"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn read_snapshot_rejects_oversized_field_length() {
+        // A 4 GiB length must be refused before any allocation is attempted
+        let mut buf = Vec::new();
+        write_header(&mut buf).unwrap();
+        buf.extend_from_slice(&TAG_PATH.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        // no value bytes follow
+
+        let err = format!("{}", read_snapshot_bytes(&buf).err().unwrap());
+        assert!(err.contains("field length"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn read_snapshot_rejects_version_zero() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        write_trailer(0, &mut buf).unwrap();
+
+        let err = format!("{}", read_snapshot_bytes(&buf).err().unwrap());
+        assert!(err.contains("version"), "unexpected error: {}", err);
     }
 
     #[test]
