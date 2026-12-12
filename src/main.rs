@@ -29,9 +29,19 @@ fn main() {
     }));
 
     if let Err(e) = run() {
-        eprintln!("fsmeta: {}", e);
+        // {:#} prints the whole error chain ("context: source"), so the
+        // underlying io error is not hidden behind a generic context.
+        eprintln!("fsmeta: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// True if the error chain contains a BrokenPipe io::Error.
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
+    })
 }
 
 fn run() -> Result<()> {
@@ -67,7 +77,15 @@ fn cmd_dump(args: &cli::DumpArgs) -> Result<()> {
 
     // Stream records directly to stdout, checking DFS order as we go
     let rx = dump::walk_stream(&config)?;
-    stream_dump_records(&rx)
+    if let Err(e) = stream_dump_records(&rx) {
+        // The consumer closed the pipe early (e.g. `fsmeta dump | head`):
+        // exit silently, as Unix tools do.
+        if is_broken_pipe(&e) {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn require_piped_stdout() -> Result<()> {

@@ -1049,3 +1049,58 @@ fn lsattr_flags_are_captured() {
         "failed to clear inode flags"
     );
 }
+
+// --- broken pipe ---
+
+/// `fsmeta dump | head` (or any consumer that closes the pipe early) must
+/// not report an error: once stdout closes, writes hit EPIPE and the
+/// process exits quietly.
+#[test]
+fn dump_exits_zero_on_broken_pipe() {
+    let dir = tmpdir("epipe");
+    // Enough records that the output cannot fit in the pipe buffer.
+    for i in 0..2000 {
+        std::fs::write(dir.join(format!("f{i:04}")), vec![0u8; 64]).unwrap();
+    }
+    let mut child = Command::new(bin())
+        .args(["dump", dir.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Close the read end before the writer can finish.
+    drop(child.stdout.take());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "dump should exit 0 when stdout closes early"
+    );
+}
+
+/// Same for `diff`, whose output goes through println! (the panic hook
+/// turns the resulting BrokenPipe panic into a silent exit).
+#[test]
+fn diff_exits_zero_on_broken_pipe() {
+    let dir = tmpdir("epipe_diff");
+    let empty = tmpdir("epipe_diff_empty");
+    for i in 0..2000 {
+        std::fs::write(dir.join(format!("f{i:04}")), b"x").unwrap();
+    }
+    let snap_a = snap_path("epipe_diff_a");
+    let snap_b = snap_path("epipe_diff_b");
+    dump_to(&empty, &snap_a);
+    dump_to(&dir, &snap_b);
+
+    let mut child = Command::new(bin())
+        .args(["diff", snap_a.to_str().unwrap(), snap_b.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "diff should exit 0 when stdout closes early"
+    );
+}
