@@ -390,17 +390,12 @@ fn dump_respects_exclude() {
 
 // --- stdin mode ---
 
-#[test]
-fn dump_from_stdin() {
-    let dir = tmpdir("stdin");
-    std::fs::write(dir.join("f1.txt"), b"one").unwrap();
-    std::fs::write(dir.join("f2.txt"), b"two").unwrap();
-    let snap = snap_path("stdin");
-
-    // --stdin reads paths from stdin but still requires a positional arg
-    let file = std::fs::File::create(&snap).unwrap();
+/// Spawn `fsmeta dump --stdin`, feed the given paths on stdin, and write
+/// the snapshot to `snap`.
+fn dump_stdin(paths: &[&str], snap: &std::path::Path) -> std::process::ExitStatus {
+    let file = std::fs::File::create(snap).unwrap();
     let mut child = Command::new(bin())
-        .args(["dump", "--stdin", dir.to_str().unwrap()])
+        .args(["dump", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::from(file))
         .stderr(std::process::Stdio::null())
@@ -408,8 +403,7 @@ fn dump_from_stdin() {
         .unwrap();
 
     use std::io::Write;
-    // Feed just one file path via stdin
-    let input = format!("{}\n", dir.join("f1.txt").to_str().unwrap());
+    let input = paths.iter().map(|p| format!("{p}\n")).collect::<String>();
     child
         .stdin
         .as_mut()
@@ -418,12 +412,100 @@ fn dump_from_stdin() {
         .unwrap();
     drop(child.stdin.take());
 
-    let status = child.wait().unwrap();
-    assert!(status.success(), "fsmeta dump --stdin failed");
+    child.wait().unwrap()
+}
+
+#[test]
+fn dump_from_stdin() {
+    let dir = tmpdir("stdin");
+    std::fs::write(dir.join("f1.txt"), b"one").unwrap();
+    std::fs::write(dir.join("f2.txt"), b"two").unwrap();
+    let snap = snap_path("stdin");
+
+    // Only the path given on stdin is captured.
+    assert!(dump_stdin(&[dir.join("f1.txt").to_str().unwrap()], &snap).success());
 
     let out = list(&snap, &[]);
     assert!(out.contains("f1.txt"));
     assert!(!out.contains("f2.txt"));
+}
+
+#[test]
+fn dump_stdin_sorts_dedupes_and_drops_nested_roots() {
+    let dir1 = tmpdir("stdin_order1");
+    let dir2 = tmpdir("stdin_order2");
+    std::fs::write(dir1.join("a.txt"), b"a").unwrap();
+    std::fs::write(dir2.join("f.txt"), b"f").unwrap();
+    let snap = snap_path("stdin_order");
+
+    // Shuffled, duplicated and nested input: the snapshot must come out
+    // sorted and deduped so that it is a valid DFS-ordered snapshot.
+    let f2 = dir2.join("f.txt");
+    let a1 = dir1.join("a.txt");
+    let paths = [
+        f2.to_str().unwrap(), // nested under dir2: dropped
+        a1.to_str().unwrap(),
+        f2.to_str().unwrap(), // duplicate
+        f2.to_str().unwrap(), // duplicate
+        a1.to_str().unwrap(), // duplicate
+        dir2.to_str().unwrap(),
+        dir1.to_str().unwrap(),
+    ];
+    assert!(dump_stdin(&paths, &snap).success());
+
+    let out = list(&snap, &[]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "expected 4 records:\n{out}");
+    let pos = |suffix: &str| {
+        lines
+            .iter()
+            .position(|l| l.ends_with(suffix))
+            .unwrap_or_else(|| panic!("{suffix} not found in:\n{out}"))
+    };
+    // dir1 before dir2 (sorted); each root before its contents (DFS)
+    assert!(pos("stdin_order1") < pos("stdin_order2"));
+    assert!(pos("stdin_order1") < pos("stdin_order1/a.txt"));
+    assert!(pos("stdin_order2") < pos("stdin_order2/f.txt"));
+
+    // A valid snapshot compares clean against the live tree.
+    let cmp = compare_out(&snap, &[dir1.to_str().unwrap(), dir2.to_str().unwrap()]);
+    assert!(
+        cmp.is_empty(),
+        "compare vs live tree must be empty, got:\n{cmp}"
+    );
+}
+
+#[test]
+fn dump_stdin_and_positional_paths_conflict() {
+    let dir = tmpdir("stdin_conflict");
+    std::fs::write(dir.join("f.txt"), b"x").unwrap();
+    let snap = snap_path("stdin_conflict");
+    let file = std::fs::File::create(&snap).unwrap();
+    let status = Command::new(bin())
+        .args(["dump", "--stdin", dir.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(file))
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "--stdin combined with path arguments must fail"
+    );
+}
+
+#[test]
+fn dump_without_paths_or_stdin_fails() {
+    let snap = snap_path("stdin_none");
+    let file = std::fs::File::create(&snap).unwrap();
+    let status = Command::new(bin())
+        .args(["dump"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(file))
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "dump without paths or --stdin must fail");
 }
 
 // --- compare: live filesystem ---

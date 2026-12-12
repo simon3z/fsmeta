@@ -38,8 +38,8 @@ pub enum Commands {
 
 #[derive(Parser)]
 pub struct DumpArgs {
-    /// Paths to walk (space-separated, repeatable)
-    #[arg(required = true)]
+    /// Paths to walk (space-separated, repeatable); optional with --stdin
+    #[arg(required = false)]
     pub paths: Vec<String>,
 
     /// Skip subtree (repeatable)

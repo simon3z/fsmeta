@@ -50,7 +50,13 @@ fn run() -> Result<()> {
 
 fn cmd_dump(args: &cli::DumpArgs) -> Result<()> {
     require_piped_stdout()?;
-    let kept = canon_roots(&args.paths);
+    if args.stdin && !args.paths.is_empty() {
+        anyhow::bail!("--stdin reads paths from stdin; do not also pass path arguments");
+    }
+    if args.paths.is_empty() && !args.stdin {
+        anyhow::bail!("pass at least one path to walk, or use --stdin");
+    }
+    let kept = dump::canon_roots(&args.paths);
     let config = dump::WalkConfig {
         paths: kept,
         excludes: args.exclude.clone(),
@@ -62,57 +68,6 @@ fn cmd_dump(args: &cli::DumpArgs) -> Result<()> {
     // Stream records directly to stdout, checking DFS order as we go
     let rx = dump::walk_stream(&config)?;
     stream_dump_records(&rx)
-}
-
-/// Canonicalize a set of roots: relative→absolute, fold `.`/`..`, sort,
-/// dedupe, drop any root that lies inside another kept root. Sorted,
-/// disjoint roots preserve global DFS order.
-fn canon_roots(paths: &[String]) -> Vec<String> {
-    let mut roots: Vec<String> = paths.iter().map(|p| canon_root(p)).collect();
-    roots.sort();
-    roots.dedup();
-    let mut kept: Vec<String> = Vec::new();
-    for r in roots {
-        if kept
-            .iter()
-            .any(|k| dump::is_excluded(&r, std::slice::from_ref(k)))
-        {
-            continue;
-        }
-        kept.push(r);
-    }
-    kept
-}
-
-/// Canonicalize a root path: absolutize (cwd-joined if relative), fold
-/// `.`/`..` components, and normalize slashes. "a/../b" → "/cwd/b".
-fn canon_root(p: &str) -> String {
-    let path = std::path::Path::new(p);
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
-            .join(path)
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for comp in abs.components() {
-        match comp {
-            std::path::Component::CurDir | std::path::Component::RootDir => {}
-            std::path::Component::ParentDir => {
-                parts.pop();
-            }
-            std::path::Component::Normal(c) => {
-                parts.push(c.to_string_lossy().into_owned());
-            }
-            std::path::Component::Prefix(_) => {}
-        }
-    }
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
 }
 
 fn require_piped_stdout() -> Result<()> {
@@ -152,7 +107,7 @@ fn stream_dump_records(rx: &std::sync::mpsc::Receiver<crate::record::FileRecord>
 
 fn cmd_compare(args: &cli::CompareArgs) -> Result<()> {
     let full_baseline = format::read_snapshot(&args.snapshot_a)?;
-    let live_roots = canon_roots(&args.live_paths);
+    let live_roots = dump::canon_roots(&args.live_paths);
 
     // User excludes apply to BOTH the live walk and the baseline, so
     // excluded subtrees can never appear as "missing" leftovers.
@@ -224,31 +179,4 @@ fn cmd_list(args: &cli::ListArgs) -> Result<()> {
         println!("{}", line);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::canon_root;
-
-    #[test]
-    fn canon_root_absolute_unchanged() {
-        assert_eq!(canon_root("/a/b"), "/a/b");
-        assert_eq!(canon_root("//a//b/"), "/a/b");
-        assert_eq!(canon_root("/"), "/");
-    }
-
-    #[test]
-    fn canon_root_collapses_dots() {
-        assert_eq!(canon_root("/a/../b"), "/b");
-        assert_eq!(canon_root("/a/./b"), "/a/b");
-        assert_eq!(canon_root("/a/../../"), "/");
-    }
-
-    #[test]
-    fn canon_root_relative_becomes_absolute() {
-        let cwd = std::env::current_dir().unwrap();
-        let cwd_str = cwd.to_string_lossy().to_string();
-        let expected = format!("{cwd_str}/x");
-        assert_eq!(canon_root("x"), expected);
-    }
 }

@@ -40,7 +40,7 @@ pub fn walk_stream(config: &WalkConfig) -> Result<mpsc::Receiver<FileRecord>> {
 
     thread::spawn(move || {
         if from_stdin {
-            walk_stdin(&tx, checksum_size_limit, verbose);
+            walk_stdin(&tx, &excludes, checksum_size_limit, verbose);
         } else {
             for p in &paths {
                 walk_dir(Path::new(p), &excludes, &tx, checksum_size_limit, verbose);
@@ -52,8 +52,68 @@ pub fn walk_stream(config: &WalkConfig) -> Result<mpsc::Receiver<FileRecord>> {
     Ok(rx)
 }
 
-/// Walk paths from stdin, capturing metadata and sending records.
-fn walk_stdin(tx: &mpsc::Sender<FileRecord>, checksum_size_limit: u64, verbose: bool) {
+/// Canonicalize a set of roots: relative→absolute, fold `.`/`..`, sort,
+/// dedupe, drop any root that lies inside another kept root. Sorted,
+/// disjoint roots preserve global DFS order.
+pub fn canon_roots(paths: &[String]) -> Vec<String> {
+    let mut roots: Vec<String> = paths.iter().map(|p| canon_root(p)).collect();
+    roots.sort();
+    roots.dedup();
+    let mut kept: Vec<String> = Vec::new();
+    for r in roots {
+        if kept
+            .iter()
+            .any(|k| is_excluded(&r, std::slice::from_ref(k)))
+        {
+            continue;
+        }
+        kept.push(r);
+    }
+    kept
+}
+
+/// Canonicalize a root path: absolutize (cwd-joined if relative), fold
+/// `.`/`..` components, and normalize slashes. "a/../b" → "/cwd/b".
+pub fn canon_root(p: &str) -> String {
+    let path = std::path::Path::new(p);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| std::path::PathBuf::from("/"))
+            .join(path)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir | std::path::Component::RootDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(c) => {
+                parts.push(c.to_string_lossy().into_owned());
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Walk paths read from stdin, one per line. Lines are canonicalized and
+/// passed through canon_roots (sorted, deduped, nested roots dropped), so
+/// the snapshot is in valid DFS order regardless of the order paths
+/// arrive. Directories are walked recursively, and excludes apply.
+fn walk_stdin(
+    tx: &mpsc::Sender<FileRecord>,
+    excludes: &[String],
+    checksum_size_limit: u64,
+    verbose: bool,
+) {
+    let mut lines: Vec<String> = Vec::new();
     for line in std::io::stdin().lines() {
         match line {
             Ok(line) => {
@@ -61,15 +121,17 @@ fn walk_stdin(tx: &mpsc::Sender<FileRecord>, checksum_size_limit: u64, verbose: 
                 if line.is_empty() {
                     continue;
                 }
-                let path = PathBuf::from(line);
-                if !capture_and_send(&path, checksum_size_limit, verbose, tx) {
-                    break;
-                }
+                lines.push(line.to_string());
             }
             Err(e) => {
                 eprintln!("warning: error reading stdin: {}", e);
                 break;
             }
+        }
+    }
+    for root in canon_roots(&lines) {
+        if !walk_dir(Path::new(&root), excludes, tx, checksum_size_limit, verbose) {
+            break;
         }
     }
 }
@@ -407,35 +469,18 @@ const FS_IOC_GETFLAGS: libc::c_ulong = {
 
 // Inode flags from <linux/fs.h> (stable UAPI values), restricted to the
 // letters defined for the `file_attrs` field in FORMAT.md.
-const FS_UNRM_FL: u64 = 0x0000_0002;       // undelete
-const FS_COMPR_FL: u64 = 0x0000_0004;     // compressed
+const FS_UNRM_FL: u64 = 0x0000_0002; // undelete
+const FS_COMPR_FL: u64 = 0x0000_0004; // compressed
 const FS_IMMUTABLE_FL: u64 = 0x0000_0010; // immutable
-const FS_APPEND_FL: u64 = 0x0000_0020;    // append only
-const FS_NODUMP_FL: u64 = 0x0000_0040;    // no dump
-const FS_NOATIME_FL: u64 = 0x0000_0080;   // do not update atime
-const FS_NOCOW_FL: u64 = 0x0080_0000;     // btrfs: do not copy-on-write
+const FS_APPEND_FL: u64 = 0x0000_0020; // append only
+const FS_NODUMP_FL: u64 = 0x0000_0040; // no dump
+const FS_NOATIME_FL: u64 = 0x0000_0080; // do not update atime
+const FS_NOCOW_FL: u64 = 0x0080_0000; // btrfs: do not copy-on-write
 
-fn get_lsattr(path: &Path) -> String {
+/// Map inode flags to the letters defined for `file_attrs` in FORMAT.md.
+/// Unknown bits are ignored.
+fn flags_to_attrs(flags: u64) -> String {
     let mut attrs = String::new();
-
-    let c_path = match CString::new(path.as_os_str().as_encoded_bytes()) {
-        Ok(p) => p,
-        Err(_) => return attrs,
-    };
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
-    if fd < 0 {
-        return attrs;
-    }
-
-    let mut flags: libc::c_ulong = 0;
-    let ret = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags as *mut libc::c_ulong) };
-    unsafe { libc::close(fd) };
-
-    if ret < 0 {
-        return attrs;
-    }
-
-    let flags = flags as u64;
     if flags & FS_APPEND_FL != 0 {
         attrs.push('a');
     }
@@ -457,8 +502,27 @@ fn get_lsattr(path: &Path) -> String {
     if flags & FS_UNRM_FL != 0 {
         attrs.push('u');
     }
-
     attrs
+}
+
+fn get_lsattr(path: &Path) -> String {
+    let c_path = match CString::new(path.as_os_str().as_encoded_bytes()) {
+        Ok(p) => p,
+        Err(_) => return String::new(),
+    };
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
+    if fd < 0 {
+        return String::new();
+    }
+
+    let mut flags: libc::c_ulong = 0;
+    let ret = unsafe { libc::ioctl(fd, FS_IOC_GETFLAGS, &mut flags as *mut libc::c_ulong) };
+    unsafe { libc::close(fd) };
+
+    if ret < 0 {
+        return String::new();
+    }
+    flags_to_attrs(flags as u64)
 }
 
 #[cfg(test)]
@@ -634,6 +698,60 @@ mod tests {
         let excludes = vec!["/proc".to_string(), "/sys".to_string()];
         assert!(!is_excluded("/home/user/file", &excludes));
         assert!(!is_excluded("/procfs", &excludes));
+    }
+
+    #[test]
+    fn canon_root_absolute_unchanged() {
+        assert_eq!(canon_root("/a/b"), "/a/b");
+        assert_eq!(canon_root("//a//b/"), "/a/b");
+        assert_eq!(canon_root("/"), "/");
+    }
+
+    #[test]
+    fn canon_root_collapses_dots() {
+        assert_eq!(canon_root("/a/../b"), "/b");
+        assert_eq!(canon_root("/a/./b"), "/a/b");
+        assert_eq!(canon_root("/a/../../"), "/");
+    }
+
+    #[test]
+    fn canon_root_relative_becomes_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let expected = format!("{cwd_str}/x");
+        assert_eq!(canon_root("x"), expected);
+    }
+
+    #[test]
+    fn canon_roots_sorts_dedupes_and_drops_nested() {
+        let roots = canon_roots(&[
+            "/b".to_string(),
+            "/a".to_string(),
+            "/a".to_string(),
+            "/a/b/c".to_string(),
+            "/a/".to_string(),
+        ]);
+        assert_eq!(roots, vec!["/a".to_string(), "/b".to_string()]);
+    }
+
+    #[test]
+    fn flags_to_attrs_maps_letters() {
+        let cases = [
+            (FS_APPEND_FL, "a"),
+            (FS_NOATIME_FL, "A"),
+            (FS_COMPR_FL, "c"),
+            (FS_NODUMP_FL, "d"),
+            (FS_IMMUTABLE_FL, "i"),
+            (FS_NOCOW_FL, "S"),
+            (FS_UNRM_FL, "u"),
+            (0, ""),
+            (FS_APPEND_FL | FS_IMMUTABLE_FL, "ai"),
+            // Unknown bits are ignored
+            (0x0001_0000_0000_0000, ""),
+        ];
+        for (flags, expected) in cases {
+            assert_eq!(flags_to_attrs(flags), expected, "flags={flags:#x}");
+        }
     }
 
     /// FS_IOC_GETFLAGS must be _IOR('f', 1, long): the ioctl magic is 'f'
