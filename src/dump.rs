@@ -136,16 +136,24 @@ fn walk_stdin(
     }
 }
 
+/// True if `path` equals `prefix` or lies under it, component-wise:
+/// "/a/bc" does not match prefix "/a/b". Trailing slashes on the prefix
+/// are ignored; an empty prefix (or "/") matches every path.
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return true;
+    }
+    match path.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    }
+}
+
 /// True if `path` equals an excluded root or lies under it. Trailing
 /// slashes on the exclude are ignored; "/" excludes everything.
 pub fn is_excluded(path: &str, excludes: &[String]) -> bool {
-    excludes.iter().any(|excl| {
-        let e = excl.trim_end_matches('/');
-        if e.is_empty() {
-            return true;
-        }
-        path == e || path.starts_with(&format!("{e}/"))
-    })
+    excludes.iter().any(|excl| path_matches_prefix(path, excl))
 }
 
 /// Recursively walk a directory, capturing metadata and sending records.
@@ -759,6 +767,29 @@ mod tests {
         let excludes = vec!["/proc".to_string(), "/sys".to_string()];
         assert!(!is_excluded("/home/user/file", &excludes));
         assert!(!is_excluded("/procfs", &excludes));
+    }
+
+    #[test]
+    fn path_matches_prefix_matches() {
+        // exact match and under a directory
+        assert!(path_matches_prefix("/a/b", "/a/b"));
+        assert!(path_matches_prefix("/a/b/c", "/a/b"));
+        // trailing slashes on the prefix are ignored
+        assert!(path_matches_prefix("/a/b", "/a/b/"));
+        // empty prefix and "/" match everything
+        assert!(path_matches_prefix("/anything", ""));
+        assert!(path_matches_prefix("/anything", "/"));
+    }
+
+    #[test]
+    fn path_matches_prefix_respects_components() {
+        // component-wise: /a/bc is not under /a/b
+        assert!(!path_matches_prefix("/a/bc", "/a/b"));
+        assert!(!path_matches_prefix("/a/bc", "/a/b/"));
+        // prefix longer than path
+        assert!(!path_matches_prefix("/a", "/a/b"));
+        // "/" is not under "/a"
+        assert!(!path_matches_prefix("/", "/a"));
     }
 
     #[test]

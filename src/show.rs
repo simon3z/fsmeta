@@ -8,15 +8,17 @@ use crate::record::FileRecord;
 pub fn show(snapshot_path: &str, file_path: &str) -> Result<()> {
     let records = crate::format::read_snapshot(snapshot_path)?;
 
-    match records.iter().find(|r| r.path == file_path) {
+    // Snapshot paths were recorded from canonicalized roots, so normalize
+    // the query the same way: relative→absolute, fold . and .., collapse
+    // duplicate slashes. (Symlinks are deliberately not resolved: the
+    // snapshot stores the path as walked.)
+    let key = crate::dump::canon_root(file_path);
+    match records.iter().find(|r| r.path == key) {
         Some(record) => {
             print_record(record);
             Ok(())
         }
-        None => {
-            eprintln!("Path not found in snapshot: {}", file_path);
-            Ok(())
-        }
+        None => anyhow::bail!("path not found in snapshot: {}", file_path),
     }
 }
 
@@ -233,7 +235,7 @@ pub fn list(snapshot_path: &str, prefixes: &[String], count_only: bool) -> Resul
             prefixes.is_empty()
                 || prefixes
                     .iter()
-                    .any(|prefix| r.path.starts_with(prefix.as_str()))
+                    .any(|prefix| crate::dump::path_matches_prefix(&r.path, prefix))
         })
         .map(|r| r.path)
         .collect();

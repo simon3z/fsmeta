@@ -227,8 +227,9 @@ fn list_with_grep_filter() {
     let snap = snap_path("list_grep");
     dump_to(&dir, &snap);
 
-    // Use the full absolute prefix to match only alpha.txt
-    let prefix = format!("{}/alpha", dir.to_str().unwrap());
+    // Component-wise prefix: the full path of alpha.txt matches only it;
+    // the textual prefix "alpha" no longer bleeds into sibling names.
+    let prefix = format!("{}/alpha.txt", dir.to_str().unwrap());
     let out = list(&snap, &["--grep", &prefix]);
     assert!(
         out.lines().any(|l| l.contains("alpha.txt")),
@@ -1137,4 +1138,103 @@ fn xattrs_and_empty_values_are_captured() {
         out.contains("user.fsmeta_empty"),
         "empty xattr missing:\n{out}"
     );
+}
+
+// --- list/show path semantics ---
+
+/// `--grep` must match component-wise: prefix /a/b matches /a/b and
+/// /a/b/c but not /a/bc.
+#[test]
+fn list_grep_respects_component_boundaries() {
+    let dir = tmpdir("grep_boundary");
+    std::fs::create_dir_all(dir.join("etc")).unwrap();
+    std::fs::create_dir_all(dir.join("etc2")).unwrap();
+    std::fs::write(dir.join("etc/f"), b"x").unwrap();
+    std::fs::write(dir.join("etc2/f"), b"y").unwrap();
+    std::fs::write(dir.join("etc.conf"), b"z").unwrap();
+
+    let snap = snap_path("grep_boundary");
+    dump_to(&dir, &snap);
+
+    // The dir itself, its contents: matched. Siblings with a shared
+    // textual prefix: not matched. Compare whole lines, since "etc" is a
+    // substring of "etc2".
+    let etc = dir.join("etc");
+    let out = list(&snap, &["--grep", etc.to_str().unwrap()]);
+    let paths: Vec<&str> = out.lines().collect();
+    let etc_s = etc.to_string_lossy().into_owned();
+    let etc_f_s = etc.join("f").to_string_lossy().into_owned();
+    let etc2_s = dir.join("etc2").to_string_lossy().into_owned();
+    let etc_conf_s = dir.join("etc.conf").to_string_lossy().into_owned();
+    assert!(paths.contains(&etc_s.as_str()), "etc missing: {out}");
+    assert!(paths.contains(&etc_f_s.as_str()), "etc/f missing: {out}");
+    assert!(!paths.contains(&etc2_s.as_str()), "etc2 leaked: {out}");
+    assert!(
+        !paths.contains(&etc_conf_s.as_str()),
+        "etc.conf leaked: {out}"
+    );
+}
+
+/// `show` normalizes the query path the same way dump records it:
+/// trailing slashes and `.` components must not defeat the lookup.
+#[test]
+fn show_normalizes_query_path() {
+    let dir = tmpdir("show_norm");
+    let f = dir.join("f.txt");
+    std::fs::write(&f, b"x").unwrap();
+
+    let snap = snap_path("show_norm");
+    dump_to(&dir, &snap);
+
+    let s = snap.to_str().unwrap();
+    // trailing slash on the query
+    let out = Command::new(bin())
+        .args(["show", s, &format!("{}/", f.to_string_lossy())])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "trailing slash query failed");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Path:"),
+        "no record printed"
+    );
+
+    // dot component: <dir>/./f.txt
+    let out = Command::new(bin())
+        .args([
+            "show",
+            s,
+            &format!(
+                "{}/./{}",
+                dir.to_string_lossy(),
+                f.file_name().unwrap().to_string_lossy()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "dot-component query failed");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Path:"),
+        "no record printed"
+    );
+}
+
+/// `show` exits non-zero when the path is not in the snapshot.
+#[test]
+fn show_missing_path_exits_nonzero() {
+    let dir = tmpdir("show_missing");
+    std::fs::write(dir.join("f.txt"), b"x").unwrap();
+    let snap = snap_path("show_missing");
+    dump_to(&dir, &snap);
+
+    let out = Command::new(bin())
+        .args([
+            "show",
+            snap.to_str().unwrap(),
+            dir.join("nope.txt").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "show must fail for a missing path");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not found"), "unhelpful stderr: {err}");
 }

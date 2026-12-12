@@ -171,7 +171,7 @@ fn filter_baseline(
             let in_scope = full_scope
                 || live_roots
                     .iter()
-                    .any(|root| r.path == *root || r.path.starts_with(&format!("{root}/")));
+                    .any(|root| dump::path_matches_prefix(&r.path, root));
             in_scope && !dump::is_excluded(&r.path, excludes)
         })
         .cloned()

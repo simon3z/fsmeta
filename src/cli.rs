@@ -104,7 +104,7 @@ pub struct ListArgs {
     /// Snapshot file
     pub snapshot: String,
 
-    /// Filter by path prefix (like grep, repeatable)
+    /// Keep paths equal to or under this prefix (component-wise; repeatable)
     #[arg(long)]
     pub grep: Vec<String>,
 

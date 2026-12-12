@@ -121,7 +121,7 @@ fsmeta list baseline.fs --count
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--grep=PATTERN` | — | Filter by path prefix (repeatable) |
+| `--grep=PATTERN` | — | Keep paths equal to or under this prefix, component-wise (repeatable) |
 | `--count` | off | Show file count only |
 
 ## Diff Output Format
