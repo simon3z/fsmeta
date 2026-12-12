@@ -51,3 +51,6 @@ jobs:
         with:
           files: |
             rpmbuild/RPMS/x86_64/fsmeta-*.x86_64.rpm
+          # v0.1.0 shipped with an empty release body; auto-generate notes
+          # from the commits since the previous tag instead.
+          generate_release_notes: true
