@@ -47,6 +47,9 @@ u16  0xFE00         // trailer magic (unmistakable: never a valid tag)
 u64  file_count     // total records written
 ```
 
+Readers MUST reject a snapshot that has no trailer (it means the writer
+was interrupted) and one whose header version is not 1.
+
 ### Tag Table
 
 | Tag     | Name             | Type           | Applies To       |
@@ -58,8 +61,8 @@ u64  file_count     // total records written
 | 0x0005  | group            | string         | all              |
 | 0x0006  | perms            | u8             | all              |
 | 0x0007  | hardlinks        | u32            | all              |
-| 0x0008  | size             | u64            | regular files    |
-| 0x0009  | mtime            | i64            | regular files    |
+| 0x0008  | size             | u64            | all              |
+| 0x0009  | mtime            | i64            | all              |
 | 0x000A  | checksum         | bytes (20)     | regular files    |
 | 0x000B  | (reserved)       | —              | —                |
 | 0x000C  | symlink_target   | string         | symlinks         |
@@ -121,12 +124,16 @@ String of characters, one per flag:
 ## CLI
 
 ```
-fsmeta dump [OPTIONS] <PATHS...>
+fsmeta dump [OPTIONS] [PATHS...]
 fsmeta compare <SNAPSHOT_A> <LIVE_PATH> [OPTIONS]
 fsmeta diff <SNAPSHOT_A> <SNAPSHOT_B> [OPTIONS]
 fsmeta show <SNAPSHOT> <PATH>
 fsmeta list <SNAPSHOT> [OPTIONS]
 ```
+
+`dump` requires at least one path, or `--stdin` (paths from stdin, one
+per line). `compare` accepts `-` as the snapshot argument to read the
+baseline from stdin.
 
 ### dump Options
 
@@ -154,7 +161,7 @@ fsmeta list <SNAPSHOT> [OPTIONS]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--grep=PATTERN` | — | Filter by path prefix (repeatable) |
+| `--grep=PATTERN` | — | Keep paths equal to or under this prefix, component-wise (repeatable) |
 | `--count` | off | Show file count only |
 
 ## Output Format (Diff)
@@ -167,12 +174,12 @@ PREFIX FLAGS PATH
 - FLAGS: 13 characters, one per flag position (`.` = no change)
 - PATH: the file path
 
-Example:
+Example (13 flag columns; missing/leftover lines never carry flags):
 ```
-!s.......F  /etc/stray-config
--.......F   /etc/old-config
-...C.....   /etc/some.conf
-..UG.....   /usr/bin/some-tool
+!.............  /etc/stray-config
+-.............  /etc/old-config
+ s........C...  /etc/some.conf
+ ...GU........  /usr/bin/some-tool
 ```
 
 Flag positions (0-indexed):

@@ -6,7 +6,7 @@
 [![Rust edition: 2021](https://img.shields.io/badge/rust-2021-orange.svg)](https://doc.rust-lang.org/edition-guide)
 [![Dependencies: 4](https://img.shields.io/badge/dependencies-4-green.svg)](Cargo.toml)
 [![Quality](https://github.com/simon3z/fsmeta/actions/workflows/quality.yml/badge.svg)](https://github.com/simon3z/fsmeta/actions/workflows/quality.yml)
-[![Tests: 87](https://img.shields.io/badge/tests-87-brightgreen.svg)](tests/)
+[![Tests: 136](https://img.shields.io/badge/tests-136-brightgreen.svg)](tests/)
 
 Filesystem metadata dump and diff tool for Linux.
 
@@ -37,7 +37,7 @@ and non-upstream xattr keywords).
 | Paradigm | Verify: does this filesystem match this manifest? | Compare: what differs between two states, field by field? |
 | Per-field diff | No (binary: MISMATCH / MISSING / EXTRA) | Yes (13 flag columns: owner, mode, xattrs, type, etc.) |
 | xattrs | No (upstream); go-mtree adds non-upstream support | Yes (all namespaces) |
-| lsattr (a, A, c, d, i, u) | No | Yes |
+| lsattr (a, A, c, d, i, S, u) | No | Yes |
 | Hard link count | Yes | Yes |
 | Diff two snapshots | No (manifest vs filesystem only) | Yes (`fsmeta diff a.fs b.fs`) |
 | Format | Text, fixed schema | Binary, versioned, extensible |
@@ -63,12 +63,14 @@ Requires:
 ## Usage
 
 ```
-fsmeta dump [OPTIONS] <PATHS...>
+fsmeta dump [OPTIONS] [PATHS...]
 fsmeta compare <SNAPSHOT_A> <LIVE_PATHS...> [OPTIONS]
 fsmeta diff <SNAPSHOT_A> <SNAPSHOT_B> [OPTIONS]
 fsmeta show <SNAPSHOT> <PATH>
 fsmeta list <SNAPSHOT> [OPTIONS]
 ```
+
+`dump` needs at least one path, or `--stdin` to read paths from stdin.
 
 ### Examples
 
@@ -103,6 +105,7 @@ fsmeta list baseline.fs --count
 | `--exclude=PATH` | — | Skip subtree (repeatable) |
 | `--stdin` | off | Read paths from stdin (one per line) |
 | `--checksum-size-limit=N` | 1 GB | Skip checksum for files > N bytes |
+| `--verbose` | off | List files as they are captured (to stderr) |
 
 ### compare Options
 
@@ -178,7 +181,7 @@ For a single flagged file, `--verbose` prints the before → after values:
 ```sh
 $ fsmeta diff --verbose baseline.fs current.fs
  s........C...  /etc/nginx/nginx.conf (s:2479→2641 C:a1b2c3d→9f8e7d6)
- X.........X...  /etc/hostname (X:security.selinux:unconfined_u:object_r:hostname_t:s0→unconfined_u:object_r:hostname_t:s1)
+ ..........X..  /etc/hostname (X:security.selinux:unconfined_u:object_r:hostname_t:s0→unconfined_u:object_r:hostname_t:s1)
 ```
 
 The same comparison can be run against the live filesystem instead of a
